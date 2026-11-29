@@ -91,6 +91,11 @@ impl WalBuffer {
         self.inner.lock().unwrap().buf.len()
     }
 
+    pub fn metric_progress(&self) -> (usize, u64) {
+        let guard = self.inner.lock().unwrap();
+        (guard.buf.len(), guard.end)
+    }
+
     pub fn end(&self) -> Lsn {
         Lsn(self.inner.lock().unwrap().end)
     }

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::db::{Db, DbError, SeriesResult, WriteBatch};
+use crate::metrics::Metric;
 use crate::model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange};
 use crate::storage::wal::WalError;
 use axum::{
@@ -45,12 +46,27 @@ pub fn router_with_query_lookback(db: Arc<Db>, lookback_ms: u64) -> Router {
         .route("/api/v1/metadata", get(prom::metadata))
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/readyz", get(prom::ready))
+        .route("/metrics", get(engine_metrics))
         .route("/api/v1/write", post(remote_write))
         .route("/debug/write_json", post(write_json))
         .route("/debug/read", get(read))
         .layer(Extension(prom::QueryLookback(lookback_ms)))
         .layer(DefaultBodyLimit::max(decode::MAX_COMPRESSED))
         .with_state(db)
+}
+
+async fn engine_metrics(State(db): State<Arc<Db>>) -> Response {
+    match tokio::task::spawn_blocking(move || db.render_engine_metrics()).await {
+        Ok(body) => (
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            body,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn remote_write(State(db): State<Arc<Db>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -90,6 +106,7 @@ fn check_remote_headers(headers: &HeaderMap) -> Result<(), (StatusCode, String)>
 }
 
 async fn write(db: &Db, batch: WriteBatch) -> Response {
+    db.metrics.add(Metric::ClientSamples, batch.sample_count());
     match db.write(batch) {
         Ok(lsn) => {
             db.wait(lsn).await;

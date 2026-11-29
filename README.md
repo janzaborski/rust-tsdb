@@ -50,6 +50,26 @@ The collector reads Windows CIM performance counters: total CPU busy percentage,
 physical RAM usage, fixed-disk space, disk read/write bytes/s, and network
 receive/send bytes/s per interface. 
 
+## TSDB engine metrics
+
+Open **Dashboards → TSDB Engine Metrics** to see ingestion, RAM buffers, process
+memory and CPU, queries, segments, and WAL activity. The dashboard starts
+populating as soon as TSDB starts, and rate charts appear after the second
+snapshot. In **Explore → TSDB**, search for metric names beginning with
+`tsdb_engine_`. Leave this prefix for engine metrics when naming client series.
+
+TSDB records a snapshot every 10 seconds using its ordinary ingestion path.
+Engine write and query totals include the sampler and dashboard. The **Client
+HTTP submissions** series shows samples submitted by HTTP writers independently.
+The buffer threshold triggers a flush and can be exceeded during concurrent
+writes. Process memory, CPU, and thread metrics are collected on Linux.
+
+Use `--engine-metrics-interval-secs` to adjust the cadence, or set it to `0` to
+disable stored snapshots. If a snapshot interval exceeds the query lookback,
+increase `--query-lookback-ms` to avoid gaps between samples. Metric history shares the database's storage and has
+no automatic expiration. External monitors can scrape the live endpoint at
+`http://localhost:8080/metrics` in Compose, including when snapshots are disabled.
+
 ## Grafana Queries
 
 In Grafana Explore, select **TSDB**. Use the metric and label picker to browse

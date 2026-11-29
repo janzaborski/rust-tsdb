@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::metrics::{EngineMetrics, Metric};
 use crate::model::{LabelSet, Sample, SeriesId, TimeRange};
 use crate::storage::{Index, Series, StorageError};
 
@@ -32,12 +33,21 @@ pub struct SegmentStore {
     _lock: File,
     segments: Vec<SegmentMeta>,
     next_number: u64,
+    metrics: Arc<EngineMetrics>,
 }
 
 impl SegmentStore {
     pub fn open(
         dir: &Path,
         index: &mut Index,
+    ) -> Result<(Self, HashMap<SeriesId, u64>), StorageError> {
+        Self::open_with_metrics(dir, index, Arc::default())
+    }
+
+    pub(crate) fn open_with_metrics(
+        dir: &Path,
+        index: &mut Index,
+        metrics: Arc<EngineMetrics>,
     ) -> Result<(Self, HashMap<SeriesId, u64>), StorageError> {
         fs::create_dir_all(dir)?;
         let lock = OpenOptions::new()
@@ -72,7 +82,9 @@ impl SegmentStore {
         let mut segments = Vec::new();
         let mut latest = HashMap::new();
         for (_, path) in &files {
-            let segment = read_segment(path)?;
+            let (segment, bytes) = read_segment(path)?;
+            metrics.add(Metric::Segments, 1);
+            metrics.add(Metric::SegmentBytes, bytes);
             let ranges = index_segment(&segment, index, &mut latest, path)?;
             segments.push(SegmentMeta {
                 path: path.clone(),
@@ -90,6 +102,7 @@ impl SegmentStore {
                 _lock: lock,
                 segments,
                 next_number,
+                metrics,
             },
             latest,
         ))
@@ -147,8 +160,13 @@ impl SegmentStore {
         self.next_number = number
             .checked_add(1)
             .ok_or_else(|| StorageError::CorruptSegment("segment number overflow".into()))?;
+        let bytes_written = bytes.len() as u64 + 20;
+        self.metrics.add(Metric::Segments, 1);
+        self.metrics.add(Metric::SegmentBytes, bytes_written);
+        self.metrics.add(Metric::SegmentWrittenBytes, bytes_written);
         Ok(())
     }
+
     pub fn read(
         &self,
         ids: &[SeriesId],
@@ -163,7 +181,10 @@ impl SegmentStore {
             }) {
                 continue;
             }
-            for series in read_segment(&meta.path)?.series {
+            let (segment, bytes) = read_segment(&meta.path)?;
+            self.metrics.add(Metric::SegmentReads, 1);
+            self.metrics.add(Metric::SegmentReadBytes, bytes);
+            for series in segment.series {
                 if let Some(id) = labels.get(&series.labels)
                     && requested.contains(id)
                 {
@@ -183,7 +204,7 @@ impl SegmentStore {
     }
 }
 
-fn read_segment(path: &Path) -> Result<Segment, StorageError> {
+fn read_segment(path: &Path) -> Result<(Segment, u64), StorageError> {
     let mut bytes = Vec::new();
     File::open(path)?.read_to_end(&mut bytes)?;
     if bytes.len() < 20 || &bytes[..8] != MAGIC {
@@ -196,6 +217,7 @@ fn read_segment(path: &Path) -> Result<Segment, StorageError> {
         return Err(StorageError::CorruptSegment(path.display().to_string()));
     }
     serde_json::from_slice(payload)
+        .map(|segment| (segment, bytes.len() as u64))
         .map_err(|_| StorageError::CorruptSegment(path.display().to_string()))
 }
 
