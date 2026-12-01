@@ -1,0 +1,264 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[polish]{babel}
+\usepackage{lmodern,microtype,amsmath,booktabs,geometry,xcolor,fancyhdr,hyperref}
+\geometry{margin=22mm,headheight=16pt}
+\definecolor{ink}{HTML}{142D42}
+\definecolor{accent}{HTML}{007F83}
+\definecolor{muted}{HTML}{536778}
+\hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,
+  pdftitle={rust-tsdb — skrypt wystąpienia},pdfauthor={Hubert Błonowski, Jan Zaborski}}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small rust-tsdb — skrypt do prób}
+\fancyhead[R]{\small Seminarium dyplomowe}
+\fancyfoot[C]{\small\thepage}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{7pt}
+\newcommand{\slajd}[4]{%
+  \clearpage\section*{Slajd #1. #2}%
+  \phantomsection\pdfbookmark[1]{Slajd #1. #2}{slide.#1}%
+  {\color{accent}\bfseries Budżet #3 \quad|\quad Zegar #4}\par}
+\newcommand{\ruch}[1]{\par{\small\color{muted}\textbf{Wskazanie i pauza}\enspace #1\par}}
+\newcommand{\przejscie}[1]{\par\textbf{Przejście}\enspace\textit{#1}\par}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\begin{document}
+\color{ink}
+\pdfbookmark[0]{Harmonogram}{schedule}
+\begin{center}
+  {\LARGE\bfseries rust-tsdb}\par
+  {\Large Skrypt wystąpienia na seminarium dyplomowe}\par
+  Hubert Błonowski i Jan Zaborski
+\end{center}
+
+\textbf{Harmonogram roboczy}
+
+\begin{center}
+  \begin{tabular}{clrr}
+    \toprule
+    Slajdy & Część & Budżet & Zegar na końcu \\
+    \midrule
+    1--5 & Czym jest TSDB & 4:30 & 4:30 \\
+    6--7 & Zakres i architektura & 2:30 & 7:00 \\
+    8--13 & Model danych i zapis na dysku & 4:45 & 11:45 \\
+    14--18 & Od zapisu do zapytania & 7:15 & 19:00 \\
+    19 & Parser PromQL & do ustalenia & $19{:}00+\Delta$ \\
+    20 & Metryki silnika w Grafanie & 1:00 & $20{:}00+\Delta$ \\
+    21 & Zakończenie & 1:00 & $21{:}00+\Delta$ \\
+    \bottomrule
+  \end{tabular}
+\end{center}
+
+$\Delta$ oznacza czas slajdu o parserze. Budżety pozostałych slajdów są czasami bazowymi.
+
+Skrypt jest wspólny dla obu prowadzących. Wybierzcie miejsce przekazania głosu podczas próby i zmieśćcie je w rozpisce. Budżet każdego slajdu obejmuje wypowiedź, wskazania, pauzy i zdanie przejściowe.
+
+Podczas wspólnej próby sprawdźcie zegar na końcu każdej części. Na slajdach z tabelami i osiami wykonajcie wszystkie wskazania i zostawcie czas na śledzenie wierszy. Rozpiska wyznacza budżet. Rzeczywisty czas ustalicie ze stoperem.
+
+Przykład w pierwszej części dotyczy nocnego backupu na hoście \code{backup-01}. Zajętość woluminu \code{/backup} wynosi 62\%, 88\% i 68\% w minutach 10, 20 i 40. Czas liczymy od uruchomienia zadania. Dwa pierwsze pomiary trafią do segmentu C, a ostatni pozostanie w RAM i WAL.
+
+\slajd{1}{Tytuł pracy}{0:30}{0:00--0:30}
+\ruch{Wskaż tytuł. Zapowiedz ścieżkę od zapisu do odczytu.}
+
+Dzień dobry, jesteśmy Hubert Błonowski i Jan Zaborski. Przedstawimy naszą pracę pod tytułem „Implementacja bazy danych szeregów czasowych w języku Rust”. Pokażemy, jak baza przyjmuje pomiary, przechowuje ich historię i odpowiada na zapytania Grafany.
+
+\przejscie{Zacznijmy od tego, jak takie dane wyglądają.}
+
+\slajd{2}{Czym jest baza szeregów czasowych?}{1:15}{0:30--1:45}
+\ruch{Wskaż nazwę metryki w selektorze Grafany, wybraną chwilę na zielonej linii, a potem obie pozycje legendy. Daj trzy sekundy na porównanie.}
+
+Na zrzucie z Grafany pytamy naszą bazę o jedną metrykę, czyli procent zajętego miejsca. Każda próbka to wartość z konkretnej chwili. Tu na zielonej linii widać moment, w którym zajętość woluminu na kopie zapasowe wzrosła. W legendzie zielona linia to wolumin backup, a żółta to wolumin data na tym samym hoście. Etykieta volume pozwala je rozróżnić. Próbki tej samej metryki i tego samego zestawu etykiet, uporządkowane według czasu, tworzą szereg. Dlatego jedno zapytanie o zajętość dysku zwraca tu dwa szeregi.
+
+Baza szeregów czasowych jest zorganizowana wokół takich odczytów. Zwykle podajemy, którego źródła szukamy i jaki odcinek czasu nas interesuje. Możemy pobrać pomiary w tym zakresie albo poprosić bazę o podsumowanie. Przy kolejnych pomiarach dopisujemy następne punkty do odpowiedniego szeregu. W naszej prezentacji cały czas śledzimy zajętość woluminu backupu na jednym hoście.
+
+\przejscie{Zobaczmy, jak ten sam rodzaj pomiaru wykorzystuje się w znacznie większej skali.}
+
+\slajd{3}{Monitoring dysków globalnej floty cache}{1:00}{1:45--2:45}
+\ruch{Wskaż flotę, potem bazę. Przejdź od alertu przez raport do prognozy i zrób krótką pauzę.}
+
+Wyobraźmy sobie flotę serwerów cache treści rozmieszczonych po całym świecie. Regularnie mierzymy zajętość każdego dysku. Z pomiarem zapisujemy czas, region, serwer i dysk, żeby później znaleźć dokładnie to urządzenie.
+
+Sercem tego systemu jest baza szeregów czasowych. Przyjmuje pomiary, kompaktuje historię, czyli scala mniejsze pliki w większe, i agreguje próbki w oknach czasu. Z bieżących danych system monitoringu odczytuje, czy zajętość przekroczyła próg. Wysyła alert do dyżurnego, który może zwolnić miejsce na wskazanym serwerze.
+
+Te same dane wystarczą do innych celów. W raporcie możemy zestawić tygodniowe maksima zajętości dla różnych regionów. Z dłuższej historii oszacujemy tempo wzrostu i zaplanujemy, gdzie i kiedy dołożyć pojemność.
+
+\przejscie{Zobaczmy, jak przykładowe narzędzia monitoringu pokazują takie dane.}
+
+\slajd{4}{Przykładowe systemy monitoringu}{0:30}{2:45--3:15}
+\ruch{Wskaż dostępność hostów w Zabbiksie i porównanie CPU w Netdata, potem podpisy o magazynie.}
+
+Zabbix pokazuje dostępność hostów i aktywne problemy. Jego serwer korzysta z bazy SQL, na przykład z PostgreSQL, do którego można dołączyć rozszerzenie TimescaleDB. Netdata zestawia obciążenie serwerów. Metryki przechowuje agent we własnym silniku bazy szeregów czasowych, dbengine. W obu przypadkach pulpit pokazuje dane, które system może pobrać z magazynu.
+
+\przejscie{Zobaczmy kilka baz i do czego można ich używać.}
+
+\slajd{5}{Bazy szeregów czasowych i ich zastosowania}{1:15}{3:15--4:30}
+\ruch{Podaj po jednym zastosowaniu dla każdej pozycji.}
+
+Prometheus ma wbudowaną bazę szeregów czasowych i jest częścią systemu monitoringu. Możemy śledzić nim liczbę błędów aplikacji i ustawić regułę alertu na jej wzrost. InfluxDB 3 Core pasuje do historii pomiarów z czujników. Dla temperatury i wilgotności można zapytać o przebieg albo policzyć średnią godzinową.
+
+TimescaleDB to rozszerzenie PostgreSQL. Przydaje się, kiedy razem z pomiarami chcemy odpytywać zwykłe tabele, na przykład zestawić historię odczytów z lokalizacją i modelem urządzenia. GreptimeDB może trzymać metryki, logi i ślady żądań w jednej bazie. Przy diagnozowaniu błędu można więc powiązać skok metryki z logami i przebiegiem konkretnych żądań.
+
+{\small\href{https://prometheus.io/docs/introduction/overview/}{Prometheus} ·
+\href{https://docs.influxdata.com/influxdb3/core/get-started/query/}{InfluxDB 3 Core} ·
+\href{https://www.tigerdata.com/docs/learn/tutorials/simulate-iot-sensor-data}{TimescaleDB} ·
+\href{https://docs.greptime.com/user-guide/overview/}{GreptimeDB}}
+
+\przejscie{Zobaczmy, którą część tego ekosystemu realizuje nasz silnik.}
+
+\medskip
+{\small\setlength{\parskip}{4pt}
+\textbf{Rozwinięcie do pytań}\par
+\textbf{Bloki Prometheusa.} Blok to katalog obejmujący określony zakres czasu. Zawiera fragmenty szeregów z próbkami, indeks do wyszukiwania danych po nazwie metryki i etykietach i metadane bloku. Dane trafiają początkowo do bloków dwugodzinnych. Kompaktowanie może je później scalić w bloki o dłuższym zakresie. \href{https://prometheus.io/docs/prometheus/latest/storage/}{Dokumentacja magazynu Prometheusa}\par
+
+\textbf{Parquet.} Plik dzieli wiersze na grupy. W każdej grupie dane danej kolumny są zapisane razem, więc można odczytać potrzebne kolumny osobno. Wspólny typ i podobne wartości mogą też ułatwiać kompresję. InfluxDB 3 Core używa tego formatu do przechowywania danych. \href{https://parquet.apache.org/docs/concepts/}{Układ Parquet} · \href{https://docs.influxdata.com/influxdb3/core/reference/internals/storage-engine/}{Magazyn InfluxDB}\par
+
+\textbf{SST.} Skrót pochodzi od angielskiej nazwy \textit{Sorted String Table}. Silnik Mito zapisuje te uporządkowane, niezmienne pliki w formacie Parquet. Dla tabeli z kluczem \code{(host, volume)} próbki są uporządkowane najpierw według klucza, a potem według czasu. Kompaktowanie scala mniejsze SST w nowy plik. \href{https://docs.greptime.com/contributor-guide/datanode/storage-engine/}{Dokumentacja silnika Mito}\par
+
+\medskip
+\textbf{Różnice z perspektywy użytkownika}\par
+\textbf{Prometheus.} Konfigurujemy odpytywanie serwerów przez HTTP, zapytania PromQL i reguły alertów. Domyślna historia leży na pojedynczym węźle. Wspólny, replikowany magazyn wymaga dodatkowego komponentu. \href{https://prometheus.io/docs/introduction/overview/}{Zbieranie i alerty} · \href{https://prometheus.io/docs/prometheus/latest/storage/}{Magazyn}\par
+
+\textbf{InfluxDB 3 Core.} Raporty piszemy w SQL lub InfluxQL, a panele PromQL wymagają przepisania. Domyślny limit odczytywanych plików oznacza w praktyce do około trzech dni danych na zapytanie. \href{https://docs.influxdata.com/influxdb3/core/get-started/query/}{Zapytania} · \href{https://docs.influxdata.com/influxdb3/core/reference/config-options/#query-file-limit}{Limit plików}\par
+
+\textbf{GreptimeDB.} Raporty w SQL i wykresy PromQL w Grafanie mogą korzystać z tej samej bazy. Przy przenoszeniu paneli trzeba sprawdzić zgodność zapytań. Skalowanie z pojedynczego procesu do klastra oznacza więcej komponentów w utrzymaniu. \href{https://docs.greptime.com/user-guide/query-data/promql/}{Zgodność PromQL} · \href{https://docs.greptime.com/user-guide/concepts/architecture/}{Architektura}\par
+}
+
+\slajd{6}{Zakres i decyzje projektowe}{1:15}{4:30--5:45}
+\ruch{Zacznij od silnika w środku diagramu. Na liście wskaż kolejno zapis pasywny, WAL i odczyt z Grafany.}
+
+Diagram pokazuje zakres naszej pracy. Zewnętrzny kolektor dostarcza pomiary, nasz silnik je zapisuje, a Grafana odczytuje wyniki. Reguły alertów należą do narzędzi monitoringu.
+
+Zakładamy jeden węzeł z lokalnym magazynem. Zewnętrzny agent lub kolektor wysyła nam paczki pomiarów przez HTTP. Z punktu widzenia bazy jest to pasywne przyjmowanie danych, czyli push. W modelu aktywnym, czyli pull, komponent zbierający sam odpytuje monitorowane źródła. W naszej architekturze za zbieranie odpowiada narzędzie po lewej stronie diagramu.
+
+Świeże próbki są w RAM, a po zrzucie trafiają do segmentów na dysku. WAL pozwala odzyskać wpisy po awarii procesu. Tryb zapisu określa, czy potwierdzenie czeka na przekazanie wpisu WAL systemowi operacyjnemu. Przy odczycie indeks wyszukuje szeregi po etykietach, a zakres czasu zawęża próbki. Podzbiór PromQL pozwala obliczać agregaty w oknach i wyświetlać wyniki w Grafanie przez źródło Prometheus.
+
+\przejscie{Złóżmy te decyzje na jednej mapie węzła.}
+
+\slajd{7}{Ogólna architektura}{1:15}{5:45--7:00}
+\ruch{Wskaż osobno urządzenie monitorujące i serwer. Przejdź po ścieżce zapisu. Po krótkiej pauzie wskaż Analityka i przejdź po ścieżce zapytania.}
+
+Klient zapisu działa na urządzeniu monitorującym i wysyła paczkę przez HTTP na serwer. Na tym serwerze działają zarówno rust-tsdb, jak i Grafana. Silnik rozpoznaje szeregi z etykiet, dopisuje wpis do WAL i aktualizuje dane w pamięci. WAL to dziennik zapisu, który przydaje się przy odtwarzaniu po awarii. RAM udostępnia świeże dane. Przy zrzucie próbki z pamięci trafiają do pliku segmentu.
+
+Analityk łączy się z Grafaną spoza serwera. Kiedy otwiera wykres, Grafana wysyła zapytanie przez HTTP. Silnik zapytań PromQL rozpoznaje wyrażenie i prosi silnik bazy o próbki z potrzebnego zakresu. Silnik bazy wybiera szeregi przy pomocy indeksu, a próbki pobiera z segmentów i RAM. Silnik zapytań oblicza wynik i zwraca go Grafanie przez HTTP.
+
+\przejscie{Zanim prześledzimy paczkę, ustalmy, po czym baza rozpoznaje szereg.}
+
+\slajd{8}{Model danych}{1:00}{7:00--8:00}
+\ruch{Wskaż nazwę metryki, potem host i wolumin. Dwie sekundy pauzy przy zmianie etykiety.}
+
+Nazwa metryki określa mierzoną wielkość. Tu jest to procent zajętego miejsca. Etykieta host wskazuje maszynę, a volume wskazuje wolumin. Cały zestaw definiuje jeden szereg. Jeżeli na tej samej maszynie zmienimy wolumin z backup na data, baza ma już do czynienia z innym szeregiem. Dzięki temu dwa pomiary z tej samej chwili pozostają przypisane do właściwych źródeł.
+
+Po rozpoznaniu szeregu pojedyncza próbka potrzebuje tylko wartości i czasu. W implementacji czas Unix podajemy w milisekundach, a wartość zapisujemy jako liczbę zmiennoprzecinkową. W przykładzie używamy minut od uruchomienia backupu, bo łatwiej odczytać, co działo się w trakcie zadania. W odpowiedzi API czas Unix jest podawany w sekundach.
+
+\przejscie{Zobaczmy, jak ten szereg i jego pomiary wyglądają po stronie Rust.}
+
+\slajd{9}{Etykiety i próbki w Rust}{0:45}{8:00--8:45}
+\ruch{Zacznij od jednego wpisu w paczce. Wskaż strzałki 25 i 29 przy etykiecie host, potem dwa pomiary po prawej.}
+
+Po zdekodowaniu żądania silnik dostaje \code{WriteBatch}. W każdym wpisie jest jeden zestaw etykiet i wektor próbek. Nazwa metryki jest etykietą \code{\_\_name\_\_}. Nazwy i wartości zajmują wspólny bufor bajtów. Offsety mówią, gdzie zaczyna się każda nazwa i wartość, więc można odczytać tekst bez kopiowania. Etykiety są sortowane po nazwie, dzięki czemu ich kolejność w żądaniu nie wpływa na tożsamość szeregu. Każda próbka ma tylko czas i wartość.
+
+\przejscie{Jak z tego zestawu etykiet znajdujemy właściwy szereg?}
+
+\slajd{10}{Indeks etykiet}{0:45}{8:45--9:30}
+\ruch{Wskaż klucz w tabeli \code{inverted}. Pokaż siódemkę w obu listach po prawej, potem wiersz dla tego ID w tabeli \code{forward}.}
+
+Przy zapisie kluczem mapy jest cały zestaw etykiet. Istniejący zestaw prowadzi do tego samego obiektu szeregu, a nowy dostaje kolejny identyfikator. Przy zapytaniu indeks odwrócony wyszukuje osobne listy dla poszczególnych warunków. W przykładzie oba warunki spełnia tylko szereg numer siedem. Listy są już posortowane, bo identyfikatory rosną przy tworzeniu szeregów. Wystarczy więc przejść przez obie listy i zatrzymać wspólne elementy. Druga mapa prowadzi od identyfikatora do obiektu szeregu.
+
+\przejscie{Gdy mamy obiekt szeregu, możemy przejść do próbek w pamięci.}
+
+\slajd{11}{Bufor szeregu w RAM}{0:45}{9:30--10:15}
+\ruch{Wskaż oba uchwyty \code{Arc} i przejdź strzałką do jednego obiektu \code{Series} na stercie.}
+
+Indeks należy do bazy. Tworzy osobną alokację na stercie dla każdego szeregu. Dwie mapy trzymają uchwyty \code{Arc} do tego samego obiektu. Kod zapisu i odczytu może sklonować uchwyt, a ostatni właściciel zwalnia obiekt. Szeregi mogą leżeć w różnych miejscach pamięci. W obrębie szeregu próbki są w jednym ciągłym wektorze, rosnąco po czasie. Wyszukiwanie binarne wybiera jego wycinek. Przy zrzucie wektor trafia do segmentu, a ostatni czas pozostaje w stanie szeregu.
+
+\przejscie{Na dysku zapisujemy te dane w dwóch postaciach.}
+
+\slajd{12}{Binarny dziennik WAL}{0:45}{10:15--11:00}
+\ruch{Pokaż bufor rekordów, potem to samo ID przy definicji szeregu i grupie próbek.}
+
+WAL koduje rekordy binarnie i odkłada je do wspólnego bufora bajtów. Nagłówek zawiera długość, typ i sumę kontrolną. W przykładzie definicja wiąże numer siedem z zestawem etykiet, a grupa próbek używa tego samego numeru. Definicję zapisujemy przy pierwszym użyciu szeregu w danej generacji WAL. Przy odtwarzaniu dziennik dostarcza etykiety i punkty w formie potrzebnej do odbudowania danych.
+
+\przejscie{Dziennik służy do odtwarzania, a segment do odczytu historii.}
+
+\slajd{13}{Projekt formatu binarnego segmentu}{0:45}{11:00--11:45}
+\ruch{Wskaż obramowanie jednego pliku i oba bloki w jego środku. Potem pokaż wpis katalogu i powiększenie bloku \code{/backup}.}
+
+W proponowanym formacie cały segment to jeden plik \code{.seg}. Obejmuje nagłówek, katalog i wszystkie bloki próbek. Blok to ciągły fragment bajtów tego pliku, po jednym na każdy zapisany w nim szereg. Wpis katalogu podaje etykiety, zakres czasu, pozycję od początku pliku, liczbę próbek i sumę kontrolną. Po sprawdzeniu zakresu odczyt może przeskoczyć pod tę pozycję. Na próbkę przypada osiem bajtów czasu Unix w milisekundach i osiem bajtów wartości \code{f64}, w porządku little-endian.
+
+\przejscie{Zobaczmy, jak pomiary woluminu trafiają do bazy.}
+
+\slajd{14}{Push i pull}{1:15}{11:45--13:00}
+\ruch{Prześledź oba kierunki strzałek. Zrób trzy sekundy pauzy nad zdekodowaną paczką.}
+
+Są dwa sposoby zainicjowania dostarczenia danych. W modelu push zewnętrzny klient sam wysyła paczkę. Po stronie bazy jest to przyjęcie pasywne. Baza wystawia endpoint i wykonuje zapis po nadejściu żądania. W modelu pull komponent zbierający inicjuje odczyt. Może co ustalony czas odpytywać źródło, na przykład pod adresem metrics, i odbierać jego aktualne pomiary. Różnica tkwi w tym, kto otwiera połączenie i decyduje o chwili pobrania.
+
+W naszym przypadku agent wysyła paczkę do endpointu zapisu, używając Prometheus Remote Write. Na dole jest zawartość po zdekodowaniu. Etykiety określają ten sam wolumin, a czasy dziesięć i dwadzieścia minut należą do jego pomiarów. Późniejszy punkt przyjdzie w kolejnym żądaniu. Pokażemy to rozdzielenie, żeby było widać, co może znaleźć się na dysku pomiędzy dwiema paczkami.
+
+\przejscie{Zobaczmy, co silnik robi z tym żądaniem.}
+
+\slajd{15}{Ścieżka zapisu}{1:15}{13:00--14:15}
+\ruch{Przejdź od HTTP do odpowiedzi. Zatrzymaj się przy WAL, żeby zaznaczyć, że rekord jest buforowany przed dopisaniem próbek do szeregu.}
+
+Handler sprawdza nagłówki i rozpakowuje paczkę Snappy. Z wiadomości Protobuf buduje \code{WriteBatch}. Jeśli dekodowanie się nie uda, klient dostaje 400. Indeks wyszukuje pełny zestaw etykiet. Pierwszy zapis tworzy nowy szereg, a kolejne paczki z tym samym zestawem korzystają z jego ID.
+
+W trybie z trwałym magazynem silnik najpierw umieszcza rekord w buforze WAL. Wpis zawiera próbki pod ID szeregu i w razie potrzeby jego definicję. WAL zwraca LSN, czyli pozycję końca rekordu w dzienniku.
+
+Dopiero potem baza blokuje stan danego szeregu i dopisuje punkty nowsze od ostatniego zaakceptowanego. Duplikaty czasu i spóźnione punkty zlicza osobno. Jeśli łączna liczba buforowanych próbek osiągnie limit, wykonuje zrzut do segmentu. Po pomyślnym zakończeniu klient dostaje 204. W trybie \code{written} odpowiedź dodatkowo czeka na postęp WAL do tego LSN.
+
+\przejscie{Zobaczmy, na którym etapie zapisu klient dostaje potwierdzenie.}
+
+\slajd{16}{Co gwarantuje HTTP 204?}{1:30}{14:15--15:45}
+\ruch{Wskaż dwa momenty potwierdzenia. Potem przejdź do synchronizacji i zrób trzy sekundy pauzy przed omówieniem utraty zasilania.}
+
+W trybie none serwer może odpowiedzieć, kiedy żądanie zostało obsłużone, a wpis nadal znajduje się w pamięci procesu. Jeżeli proces przestanie działać przed przekazaniem tych bajtów do systemu operacyjnego, wpis może przepaść.
+
+W trybie written odpowiedź czeka, aż flusher zapisze bajty do pliku widocznego dla systemu operacyjnego. Kiedy przerywamy jedynie proces bazy, system dalej działa i ma już przekazane dane pliku. Utrata zasilania obejmuje również pamięć systemu, więc tak samo trzeba spojrzeć na krok po prawej, czyli synchronizację z nośnikiem. Oba dostępne tryby mogą potwierdzić wcześniej. Synchronizację wykonuje osobny mechanizm.
+
+W przykładzie potwierdzamy paczkę zawierającą pierwsze dwa pomiary. Jeśli jej wpis w chwili awarii nadal był w buforze procesu, restart może go nie zobaczyć. Kompletny wpis w pliku WAL wystarczy do odtworzenia tych pomiarów po awarii samego procesu.
+
+\przejscie{Załóżmy, że zapis się udał. Przejdźmy teraz ścieżkę w drugą stronę, od zapytania Grafany do wyniku.}
+
+\slajd{17}{Ścieżka odczytu}{1:15}{15:45--17:00}
+\ruch{Przejdź od HTTP do odpowiedzi. Zatrzymaj się przy magazynie i wskaż oba źródła próbek.}
+
+Grafana przekazuje wyrażenie PromQL, początek i koniec przedziału oraz krok obliczeń. Parser rozpoznaje selektor i ewentualną funkcję okna. Jeżeli funkcja potrzebuje ostatnich trzydziestu minut, odczyt sięga o tyle wstecz przed początek przedziału. Indeks przecina listy identyfikatorów dla metryki, hosta i woluminu.
+
+Magazyn sprawdza metadane, żeby pominąć segmenty spoza zakresu lub bez wybranego szeregu. W naszym przykładzie dwa pierwsze pomiary są już w segmencie C, a późniejszy pomiar z czterdziestej minuty został w RAM. Silnik łączy je w chronologiczny wektor.
+
+Dla każdej chwili obliczeń silnik wybiera próbki z odpowiedniego okna i liczy wynik osobno dla szeregu. Odpowiedź zawiera etykiety oraz czasy i wartości wyników. W API czas Unix jest w sekundach, a wewnątrz bazy w milisekundach.
+
+\przejscie{Rozłóżmy teraz na części konkretne wyrażenie, które Grafana wysyła dla tego wykresu.}
+
+\slajd{18}{Podzbiór PromQL}{2:00}{17:00--19:00}
+\ruch{Przejdź przez metrykę, nawiasy klamrowe, okno i funkcję. Przy 30m zrób dwie sekundy pauzy.}
+
+Zacznijmy od środka wyrażenia. Sama nazwa metryki wskazuje pomiary procentowej zajętości. W nawiasach klamrowych podajemy host i wolumin. W naszym przypadku pozostaje jeden szereg opisujący miejsce na kopie zapasowe na wybranej maszynie.
+
+Nawias kwadratowy z trzydziestoma minutami określa, jak daleko wstecz sięga okno przy każdym obliczeniu. Funkcja na zewnątrz mówi, co zrobić z próbkami z tego przedziału. Średnia bierze wartości dostępne w oknie i dzieli ich sumę przez liczność próbek. Robi to osobno dla każdego wybranego szeregu. Możemy też użyć maksimum z tego samego okna. Ono odpowiada na pytanie o najwyższą zaobserwowaną zajętość. Długość okna pozostaje wtedy taka sama, a zmienia się tylko to, czego szukamy w środku.
+
+\przejscie{Krótko pokażmy, co parser przekazuje silnikowi.}
+
+\slajd{19}{Parser PromQL}{do ustalenia}{19:00--19:00 + $\Delta$}
+\ruch{Wskaż granicę między \code{parse()} i wykonaniem.}
+
+Za tekst zapytania odpowiada ręczny parser naszego podzbioru PromQL. Silnik dostaje od niego \code{Expr}. Dla funkcji okna parser przekazuje trzy rzeczy: operację, selektor i długość okna w milisekundach. Na tej strukturze pracuje wykonanie zapytania.
+
+\przejscie{Zobaczmy jeszcze, co Grafana pokazuje o pracy samego silnika.}
+
+\slajd{20}{Metryki silnika w Grafanie}{1:00}{19:00--20:00 + $\Delta$}
+\ruch{Wskaż zielone Ready, a następnie ząbki w panelu RAM buffer samples.}
+
+Na tym dashboardzie obserwujemy działanie samej bazy. Pole Ready pokazuje, że silnik zgłasza gotowość do pracy. Na wykresie bufora widać powtarzalny cykl. Liczba próbek rośnie w miarę zapisu i spada, gdy zrzut przejmuje próbki z RAM. Obok mamy tempo przyjmowania próbek, a niżej średnie czasy obsługi operacji oraz pamięć procesu. Te metryki pozwalają zestawić pracę zapisu i odczytu z tym, co w tym samym czasie dzieje się w buforze.
+
+\przejscie{Podsumujmy drogę od paczki pomiarów do wyniku w Grafanie.}
+
+\slajd{21}{Zakończenie}{1:00}{20:00--21:00 + $\Delta$}
+\ruch{Podsumuj drogę od paczki pomiarów do wyniku w Grafanie.}
+
+Zbudowaliśmy jednowęzłową bazę szeregów czasowych w Rust. Kolektor przekazuje jej paczki Remote Write. Indeks wiąże pomiary z właściwym szeregiem, WAL pozwala odtworzyć zapis, a zrzut przenosi starsze próbki z RAM do segmentów. Gdy Grafana wysyła zapytanie, baza wybiera szeregi po etykietach, zbiera próbki z obu miejsc i oblicza wynik w obsługiwanym podzbiorze PromQL. To cała ścieżka od przyjęcia danych do ich odczytu.
+
+\przejscie{Dziękujemy za uwagę.}
+
+\end{document}

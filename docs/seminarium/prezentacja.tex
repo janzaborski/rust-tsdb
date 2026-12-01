@@ -1,0 +1,611 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[polish]{babel}
+\usepackage{lmodern,booktabs,array,colortbl,tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\definecolor{ink}{HTML}{142D42}
+\definecolor{accent}{HTML}{007F83}
+\definecolor{muted}{HTML}{536778}
+\definecolor{pale}{HTML}{EAF5F4}
+\setbeamercolor{normal text}{fg=ink,bg=white}
+\setbeamercolor{structure}{fg=accent}
+\setbeamercolor{frametitle}{fg=ink}
+\setbeamercolor{block title}{fg=white,bg=accent}
+\setbeamercolor{block body}{fg=ink,bg=pale}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+\setbeamerfont{block title}{size=\normalsize,series=\bfseries}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize items}[circle]
+\setbeamertemplate{headline}{}
+\setbeamersize{text margin left=8mm,text margin right=8mm}
+\setbeamertemplate{frametitle}{\vspace{3mm}\insertframetitle\par\vspace{1mm}}
+\setbeamertemplate{footline}{%
+  \hfill\textcolor{muted}{\scriptsize\insertframenumber/\inserttotalframenumber}\hspace{8mm}\vspace{3mm}}
+\newcommand{\takeaway}[1]{\par\vspace{2mm}{\setlength{\fboxsep}{5pt}%
+  \colorbox{pale}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{#1}}}} 
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\firstpoint}{\textcolor{ink}{\ensuremath{(10,62)}}}
+\newcommand{\secondpoint}{\textcolor{ink}{\ensuremath{(20,88)}}}
+\newcommand{\pointsunit}{\textcolor{muted}{Czas w min od startu backupu, zajętość w \%}}
+\tikzset{
+  component/.style={draw=accent,fill=pale,rounded corners=2pt,
+    align=center,minimum height=10mm,inner sep=3pt,font=\small},
+  client/.style={component,draw=muted,fill=white,text=muted},
+  flow/.style={-{Stealth},thick,accent},
+  reading/.style={-{Stealth},thick,dashed,ink},
+  edge label/.style={font=\scriptsize,fill=white,inner sep=1pt},
+  data box/.style={component,minimum height=7mm,inner sep=2pt,font=\scriptsize},
+  data heading/.style={data box,fill=accent,text=white,font=\small\bfseries},
+  data caption/.style={font=\scriptsize,text=muted,inner sep=1pt},
+  path stage/.style={data heading,minimum width=30mm,minimum height=10mm},
+  path detail/.style={anchor=west,align=left,font=\small,inner sep=0pt}
+}
+
+\newcommand{\storagecell}[6]{%
+  \path[draw=accent!45,line width=.35pt,fill=#5] (#1,#3) rectangle (#2,#4);
+  \node[font=\scriptsize,align=center,inner sep=1pt] at ({(#1+#2)/2},{(#3+#4)/2}) {#6};}
+
+\tikzset{
+  map/.style={component,minimum width=18mm,minimum height=7mm,inner sep=1.5pt,font=\scriptsize},
+  map client/.style={map,fill=white,draw=muted},
+  map area/.style={draw=muted!55,fill=ink!2},
+  map label/.style={anchor=west,font=\scriptsize\bfseries,inner sep=0pt},
+  dimmed/.style={opacity=.25}
+}
+\newcommand{\architecture}[3]{%
+  \begin{tikzpicture}[x=.125mm,y=-.125mm]
+    \begin{scope}[#1]
+      \path[fill=ink!8] (40,85) rectangle (267,143);
+      \path[map area,fill=none] (40,85) rectangle (267,227);
+      \draw[muted!55] (40,143)--(267,143);
+      \node[map label,anchor=center,align=center] at (153.5,114) {Urządzenie\\monitorujące};
+    \end{scope}
+    \path[map area] (290,55) rectangle (1150,425);
+    \path[fill=ink!8] (290,55) rectangle (1150,85);
+    \draw[muted!55] (290,85)--(1150,85);
+    \draw[muted!55] (290,55) rectangle (1150,425);
+    \node[map label] at (304,70) {Serwer};
+    \path[fill=white] (483,105) rectangle (1128,403);
+    \path[fill=accent!14] (483,105) rectangle (1128,135);
+    \draw[accent!55] (483,135)--(1128,135);
+    \draw[accent!55] (483,105) rectangle (1128,403);
+    \node[map label] at (497,120) {rust-tsdb};
+
+    \node[map client,#1] (agent) at (152,172.5) {Klient zapisu};
+    \node[map client,#2] (analyst) at (152,345.5) {Analityk};
+    \node[map client,#2] (grafana) at (385.5,345.5) {Grafana};
+    \node[map,#1] (write) at (575.5,172.5) {HTTP zapis};
+    \node[map,#2] (query) at (575.5,345.5) {HTTP odczyt};
+    \node[map,#3] (db) at (790.5,258.5) {Silnik bazy};
+    \node[map,#2] (index) at (790.5,172.5) {Indeks};
+    \node[map,#2] (promql) at (790.5,345.5) {Silnik zapytań\\PromQL};
+    \node[map,#1] (wal) at (1005.5,167.5) {WAL};
+    \node[map,#3] (ram) at (1005.5,258.5) {RAM};
+    \node[map,#2] (seg) at (1005.5,345.5) {Segmenty};
+
+    \draw[flow,#1] (agent.east)--(write.west);
+    \draw[flow,#1] (write.east)--([yshift=1.4mm]db.west);
+    \draw[flow,#1] ([yshift=2.5mm]db.east)--(wal.west);
+    \draw[flow,#1] ([yshift=1mm]db.east)--([yshift=1mm]ram.west);
+    \draw[reading,#2] (analyst.east)--(grafana.west);
+    \draw[reading,#2] (grafana.east)--(query.west);
+    \draw[reading,#2] (query.east)--(promql.west);
+    \draw[reading,#2] (promql.north)--(db.south);
+    \draw[reading,#2] (db.north)--(index.south);
+    \draw[reading,#2] ([yshift=-1mm]db.east)--([yshift=-1mm]ram.west);
+    \draw[reading,#2] ([yshift=-2.5mm]db.east)--(seg.west);
+    \draw[flow,#3] (ram.south)--node[edge label,right]{zrzut} (seg.north);
+  \end{tikzpicture}}
+\hypersetup{pdftitle={Implementacja bazy danych szeregów czasowych w języku Rust},
+  pdfauthor={Hubert Błonowski, Jan Zaborski}}
+\begin{document}
+
+\section{Czym jest TSDB}
+
+% 01 | 0:30 | 0:00--0:30
+\begin{frame}
+	\begin{columns}[c,onlytextwidth]
+		\begin{column}{.47\linewidth}
+			{\color{accent}\large Seminarium dyplomowe}\par\vspace{4mm}
+			{\Large\bfseries Implementacja bazy danych\\[.5mm] szeregów czasowych\\[.5mm] w języku Rust}\par\vspace{5mm}
+			Hubert Błonowski i Jan Zaborski
+		\end{column}
+		\begin{column}{.50\linewidth}
+			\centering
+			\includegraphics[width=\linewidth]{mini-tsdb-crab.png}
+		\end{column}
+	\end{columns}
+\end{frame}
+
+% 02 | 1:15 | 0:30--1:45
+\begin{frame}{Czym jest baza szeregów czasowych?}
+	\begin{columns}[c,onlytextwidth]
+		\begin{column}{.51\linewidth}
+			\centering
+			\includegraphics[width=\linewidth,height=.70\paperheight,keepaspectratio]{slajd2-screenshot.png}\par
+			\vspace{1mm}
+			{\scriptsize\textcolor{muted}{}}
+		\end{column}
+		\begin{column}{.45\linewidth}
+			{\color{accent}\bfseries Metryka}\par
+			Mierzona wielkość, np. zajętość dysku w procentach.\par\vspace{2.5mm}
+			{\color{accent}\bfseries Próbka}\par
+			Jedna wartość i jej znacznik czasu.\par\vspace{2.5mm}
+			{\color{accent}\bfseries Szereg czasowy}\par
+			Próbki tej samej metryki i zestawu etykiet, uporządkowane według czasu. Tu etykieta \code{volume} rozróżnia woluminy.\par\vspace{2.5mm}
+			{\color{accent}\bfseries Baza szeregów czasowych (TSDB)}\par
+			Przechowuje próbki i umożliwia odczyt według szeregu i zakresu czasu.
+		\end{column}
+	\end{columns}
+\end{frame}
+
+% 03 | 1:00 | 1:45--2:45
+\begin{frame}{Przykładowe zastosowanie tsdb w realnym systemie}
+	\centering
+	\begin{tikzpicture}
+		\node[client,text width=98mm] (fleet) at (0,0)
+		{\textbf{Serwery cache treści na całym świecie}\par
+			Regularny pomiar zajętości każdego dysku};
+		\node[component,text width=106mm] (database) at (0,-1.77)
+		{\textbf{Baza szeregów czasowych}\par
+			Przyjmuje pomiary, kompaktuje pliki historii i agreguje dane w oknach.};
+		\node[component,text width=37mm,minimum height=17mm] (alert) at (-4.7,-3.93)
+		{\textbf{Alert}\par
+			Przekroczenie progu.\par Dyżurny zwalnia miejsce.};
+		\node[component,text width=37mm,minimum height=17mm] (report) at (0,-3.93)
+		{\textbf{Raport}\par
+			Maksimum zajętości\par w tygodniu dla regionu.};
+		\node[component,text width=37mm,minimum height=17mm] (forecast) at (4.7,-3.93)
+		{\textbf{Prognoza}\par
+			Trend zajętości\par i plan rozbudowy.};
+		\draw[flow] (fleet)--node[edge label,right]{czas, region, serwer, dysk, zajętość} (database);
+		\draw[reading] ([xshift=-32mm]database.south) -- (alert.north);
+		\draw[reading] (database.south) -- (report.north);
+		\draw[reading] ([xshift=32mm]database.south) -- (forecast.north);
+	\end{tikzpicture}
+\end{frame}
+
+% 04 | 0:30 | 2:45--3:15
+\begin{frame}{Przykładowe systemy monitoringu}
+	\begin{columns}[T,onlytextwidth]
+		\begin{column}{.484\linewidth}
+			{\large\bfseries Zabbix}\par\vspace{2mm}
+			\parbox[t][37mm][t]{\linewidth}{\includegraphics[width=\linewidth,height=36mm,keepaspectratio]{zabbix-global-view.png}}\par
+			{\small Dostępność hostów i aktywne problemy}\par\vspace{1.5mm}
+			{\small\textbf{Baza serwera} \enspace MySQL, MariaDB lub PostgreSQL, także z TimescaleDB.}
+		\end{column}
+		\begin{column}{.484\linewidth}
+			{\large\bfseries Netdata}\par\vspace{2mm}
+			\parbox[t][37mm][t]{\linewidth}{\includegraphics[width=\linewidth,height=36mm,keepaspectratio]{netdata-server-overview.png}}\par
+			{\small Porównanie obciążenia serwerów}\par\vspace{1.5mm}
+			{\small\textbf{Magazyn metryk} \enspace \code{dbengine}, wbudowana baza szeregów czasowych Netdata Agent.}
+		\end{column}
+	\end{columns}
+\end{frame}
+
+% 05 | 1:15 | 3:15--4:30
+\begin{frame}{Bazy szeregów czasowych i ich zastosowania}
+	\begin{itemize}
+		\setlength{\itemsep}{4mm}
+		\item \textbf{Prometheus (wbudowana TSDB)} — monitoring serwerów i aplikacji, np. alerty o wzroście liczby błędów.
+		\item \textbf{InfluxDB 3 Core} — zbieranie i analiza pomiarów z czujników, np. temperatury i wilgotności.
+		\item \textbf{TimescaleDB} — analiza telemetrii w PostgreSQL, np. historia odczytów powiązana z danymi o urządzeniach.
+		\item \textbf{GreptimeDB} — diagnostyka usług z użyciem metryk, logów i śladów żądań w jednej bazie.
+	\end{itemize}
+\end{frame}
+
+\section{Zakres i architektura}
+
+% 06 | 1:15 | 4:30--5:45
+\begin{frame}{Zakres pracy i decyzje projektowe}
+	\centering
+	\begin{tikzpicture}
+		\node[client,text width=21mm] (source) at (0,0) {Zewnętrzny\par kolektor};
+		\node[component,text width=46mm] (db) at (4.65,0) {\bfseries Silnik bazy danych w Rust};
+		\node[client,text width=23mm] (consumer) at (9.3,0) {Grafana i narzędzia monitoringu};
+		\draw[flow] (source)--(db); \draw[reading] (consumer)--(db);
+	\end{tikzpicture}
+	\par\vspace{2mm}
+	\begin{itemize}
+		\setlength{\itemsep}{1.5mm}
+		\item \textbf{Wdrożenie} — jeden węzeł z lokalnym magazynem.
+		\item \textbf{Zapis pasywny (push)} — zewnętrzny agent lub kolektor wysyła paczki HTTP.
+		\item \textbf{Magazyn} — świeże próbki w RAM, historia w segmentach na dysku.
+		\item \textbf{Trwałość} — WAL do odtworzenia zapisu, tryby potwierdzeń \code{none} i \code{written}.
+		\item \textbf{Odczyt} — indeks etykiet, zapytania po zakresie czasu i agregacje w oknach.
+		\item \textbf{Integracja} — podzbiór PromQL i źródło Prometheus w Grafanie.
+	\end{itemize}
+	\vspace{1mm}
+	{\small Za zbieranie pomiarów, wizualizację i alerty odpowiadają narzędzia zewnętrzne.}
+\end{frame}
+
+% 07 | 1:15 | 5:45--7:00
+\begin{frame}{Ogólna architektura rust-tsdb}
+	\centering\architecture{}{}{}\par\vspace{3mm}
+	{\small
+		\tikz[baseline=-.6ex]{\draw[flow] (0,0)--(9mm,0);}\enspace Zapis i zrzut
+		\qquad
+		\tikz[baseline=-.6ex]{\draw[reading] (0,0)--(9mm,0);}\enspace Zapytania}
+\end{frame}
+
+\section{Model danych}
+
+% 08 | 1:00 | 7:00--8:00
+\begin{frame}{Model danych}
+	\begin{block}{Szereg}
+		\code{disk\_used\_percent\{host="backup-01",volume="/backup"\}}
+	\end{block}
+	\vspace{2mm}
+	\begin{tabular}{@{}L{.27\linewidth}L{.64\linewidth}@{}}
+		\toprule
+		Metryka  & \code{disk\_used\_percent} — udział zajętego miejsca          \\[2mm]
+		Etykiety & \code{host="backup-01"} i \code{volume="/backup"}             \\[2mm]
+		Próbka   & Czas Unix w ms i wartość \code{f64}, np. $88\%$ w 20. minucie \\
+		\bottomrule
+	\end{tabular}
+\end{frame}
+
+% 09 | 0:45 | 8:00--8:45
+\begin{frame}{Silnik zapisu · etykiety i próbki w Rust}
+	\centering
+	\begin{tikzpicture}[x=.98mm,y=-1mm,
+			panel/.style={draw=accent,fill=white,rounded corners=2pt},
+			caption/.style={anchor=west,font=\scriptsize,text=muted,inner sep=0pt},
+			byte offset/.style={font=\scriptsize\ttfamily,text=accent,inner sep=1pt},
+			byte cell/.style={draw=accent!55,line width=.3pt},
+			byte text/.style={font=\scriptsize\ttfamily,inner sep=0pt}]
+		\node[component,fill=accent,text=white,minimum width=62mm] (batch) at (72,6)
+		{\textbf{\code{WriteBatch}}\\[-.2ex]{\scriptsize\code{Vec<(LabelSet, Vec<Sample>)>}}};
+		\draw[thick,accent] (batch.south) -- (72,17);
+		\node[caption] at (74,14.5) {jeden wpis dla \code{/backup}};
+		\draw[flow] (72,17) -| (47.5,22);
+		\draw[flow] (72,17) -| (122,22);
+
+		\draw[panel] (0,22) rectangle (95,60);
+		\path[fill=pale] (.4,22.4) rectangle (94.6,30);
+		\node[anchor=west,font=\small\bfseries] at (2,26) {\code{LabelSet}};
+		\node[caption] at (3,34) {Tablica offsetów \code{Box<[LabelOffset]>}};
+		\node[caption] at (3,56) {Wspólny bufor bajtów \code{Box<[u8]>}};
+		\foreach \leftedge/\rightedge/\offset/\bytes/\cellcolor in {
+		4/18/0/{\_\_name\_\_}/pale,
+		18/46/8/disk\_used\_percent/white,
+		46/55/25/host/pale,
+		55/71/29/backup-01/white,
+		71/81/38/volume/pale,
+		81/92/44/{/backup}/white}
+		{
+		\path[byte cell,fill=\cellcolor] (\leftedge,45) rectangle (\rightedge,52);
+		\node[byte text] at ({(\leftedge+\rightedge)/2},48.5) {\bytes};
+		\node[byte offset] at (\leftedge,38.5) {\offset};
+		\draw[flow,line width=.45pt,-{Stealth[length=1.35mm]}] (\leftedge,40.3) -- (\leftedge,44.8);
+		}
+
+		\draw[panel] (99,22) rectangle (145,60);
+		\path[fill=pale] (99.4,22.4) rectangle (144.6,30);
+		\node[anchor=west,font=\small\bfseries] at (101,26) {\code{Vec<Sample>}};
+		\node[byte text] at (113.5,34) {timestamp: u64};
+		\node[byte text] at (134.5,34) {value: f64};
+		\foreach \row/\elapsed/\value in {42/{600\,000}/62.0,50/{1\,200\,000}/88.0}
+		{
+		\path[byte cell,fill=pale] (102,\row-3) rectangle (142,\row+3);
+		\draw[byte cell] (125,\row-3) -- (125,\row+3);
+		\node[font=\scriptsize] at (113.5,\row) {$t_0 + \elapsed$};
+		\node[byte text] at (133.5,\row) {\value};
+		}
+		\node[caption] at (102,56) {$t_0$ · start backupu (Unix, ms)};
+	\end{tikzpicture}
+\end{frame}
+
+% 10 | 0:45 | 8:45--9:30
+\begin{frame}{Indeks · klucze i wartości}
+	\centering
+	\begin{tikzpicture}[x=.98mm,y=-1mm]
+		\node[data heading,minimum width=140mm] at (72,4) {\code{Index} · przykładowe wpisy};
+		\node[data caption,anchor=west] at (1,14) {\textbf{\code{inverted}} · zapis po komplecie etykiet};
+		\node[data caption,anchor=west] at (74,14) {\textbf{\code{postings.entries}} · odczyt po etykietach};
+
+		\storagecell{1}{50}{17}{24}{pale}{klucz: \code{Arc<LabelSet>}}
+		\storagecell{50}{70}{17}{24}{pale}{\code{Arc<Series>}}
+		\storagecell{1}{50}{24}{38}{white}{\code{disk\_used\_percent}\\
+			\code{host="backup-01"}\\\code{volume="/backup"}}
+		\storagecell{50}{70}{24}{38}{accent!17}{szereg 7}
+
+		\storagecell{74}{90}{17}{24}{pale}{nazwa}
+		\storagecell{90}{116}{17}{24}{pale}{\code{NameEntry.values}}
+		\storagecell{116}{143}{17}{24}{pale}{\code{Vec<SeriesId>}}
+		\storagecell{74}{90}{24}{31}{white}{\code{host}}
+		\storagecell{90}{116}{24}{31}{white}{\code{backup-01}}
+		\storagecell{116}{129.5}{24}{31}{accent!17}{\textbf{7}}
+		\storagecell{129.5}{143}{24}{31}{white}{9}
+		\storagecell{74}{90}{31}{38}{white}{\code{volume}}
+		\storagecell{90}{116}{31}{38}{white}{\code{/backup}}
+		\storagecell{116}{129.5}{31}{38}{accent!17}{\textbf{7}}
+		\storagecell{129.5}{143}{31}{38}{white}{12}
+
+		\node[data caption,anchor=west] at (1,44) {\textbf{\code{forward}} · dostęp do szeregu po ID};
+		\storagecell{1}{28}{47}{54}{pale}{klucz: \code{SeriesId}}
+		\storagecell{28}{70}{47}{54}{pale}{wartość: \code{Arc<Series>}}
+		\storagecell{1}{28}{54}{61}{white}{7}
+		\storagecell{28}{70}{54}{61}{accent!17}{ten sam szereg 7}
+		\node[data caption,anchor=west] at (74,48) {Posortowane listy ID wystarczy przeciąć.};
+		\node[data box,minimum width=49mm] at (105,57)
+		{$[\mathbf{7},9] \cap [\mathbf{7},12] = [\mathbf{7}]$};
+	\end{tikzpicture}
+\end{frame}
+
+% 11 | 0:45 | 9:30--10:15
+\begin{frame}{RAM · każdy szereg ma własny stan}
+	\centering
+	\begin{tikzpicture}[x=.98mm,y=-.93mm]
+		\node[data heading,minimum width=140mm] at (72,4)
+		{\code{Db.index} · indeks tworzy szeregi i trzyma uchwyty \code{Arc}};
+		\storagecell{1}{67}{10}{17}{pale}{\code{forward} · po ID}
+		\storagecell{77}{143}{10}{17}{pale}{\code{inverted} · po zestawie etykiet}
+		\storagecell{1}{36}{17}{24}{white}{\code{SeriesId(7)}}
+		\storagecell{36}{67}{17}{24}{accent!17}{\code{Arc<Series>}}
+		\storagecell{77}{112}{17}{24}{white}{\code{LabelSet} dla \code{/backup}}
+		\storagecell{112}{143}{17}{24}{accent!17}{\code{Arc<Series>}}
+		\draw[thick,accent] (51.5,24) |- (72,28) -| (127.5,24);
+		\draw[flow] (72,28) -- (72,31);
+		\node[data heading,minimum width=140mm] at (72,34.5)
+		{Jeden obiekt \code{Series} na stercie · pole \code{state: Mutex<SeriesState>}};
+
+		\storagecell{1}{44}{40}{56}{pale}{\code{samples: Vec<Sample>}}
+		\storagecell{44}{93.5}{40}{47}{pale}{\code{samples[0]}}
+		\storagecell{93.5}{143}{40}{47}{accent!17}{\code{samples[1]}}
+		\storagecell{44}{69.5}{47}{56}{white}{\code{timestamp}\\$t_{10}$}
+		\storagecell{69.5}{93.5}{47}{56}{white}{\code{value}\\62.0}
+		\storagecell{93.5}{119}{47}{56}{accent!17}{\code{timestamp}\\$t_{20}$}
+		\storagecell{119}{143}{47}{56}{accent!17}{\code{value}\\88.0}
+		\storagecell{1}{44}{56}{63}{pale}{\code{newest: Option<u64>}}
+		\storagecell{44}{143}{56}{63}{white}{\code{Some(}$t_{20}$\code{)}}
+		\node[data caption,anchor=west] at (1,67)
+		{Próbki rosnąco po czasie. $t_n$ to czas Unix w ms w $n$. minucie backupu.};
+		\node[data caption,anchor=east] at (143,67)
+		{Odczyt 15–25 min: \code{samples[1..2]}};
+	\end{tikzpicture}
+\end{frame}
+
+% 12 | 0:45 | 10:15--11:00
+\begin{frame}{WAL · binarny dziennik zapisu}
+	\centering
+	\begin{tikzpicture}[x=.98mm,y=-1mm]
+		\node[data heading,minimum width=140mm] at (72,4) {\code{WalBuffer} · rekordy w \code{Vec<u8>} przed zapisem};
+		\storagecell{1}{54}{12}{20}{accent!17}{rekord zapisu \code{/backup}}
+		\storagecell{54}{103}{12}{20}{white}{kolejny rekord}
+		\storagecell{103}{143}{12}{20}{white}{\ldots}
+		\draw[accent!55] (1,20) -- (1,30) (54,20) -- (143,30);
+
+		\storagecell{1}{25}{30}{39}{pale}{nagłówek}
+		\storagecell{25}{51}{30}{39}{pale}{liczniki}
+		\storagecell{51}{88}{30}{39}{pale}{definicje szeregów}
+		\storagecell{88}{143}{30}{39}{pale}{grupy próbek}
+		\storagecell{1}{25}{39}{55}{white}{długość, CRC,\\typ rekordu}
+		\storagecell{25}{51}{39}{55}{white}{1 definicja,\\1 grupa próbek}
+		\storagecell{51}{62}{39}{55}{accent!17}{ID 7}
+		\storagecell{62}{88}{39}{55}{white}{\code{LabelSet}\\dla \code{/backup}}
+		\storagecell{88}{99}{39}{55}{accent!17}{ID 7}
+		\storagecell{99}{113}{39}{55}{white}{2 próbki}
+		\storagecell{113}{128}{39}{55}{white}{$(t_{10},62.0)$}
+		\storagecell{128}{143}{39}{55}{white}{$(t_{20},88.0)$}
+		% \node[data caption,anchor=west] at (1,61)
+		% {Przy odtwarzaniu ID 7 wiąże próbki z etykietami.};
+	\end{tikzpicture}
+\end{frame}
+
+% 13 | 0:45 | 11:00--11:45
+\begin{frame}{Segment · projekt formatu binarnego}
+	\centering
+	\begin{tikzpicture}[x=.98mm,y=-.93mm]
+		\node[data heading,minimum width=140mm] at (72,4)
+		{Jeden segment = jeden plik \code{.seg} · proponowany układ};
+		\draw[accent,thick,rounded corners=2pt] (1,11) rectangle (143,32);
+		\storagecell{2}{37}{12}{20}{pale}{nagłówek}
+		\storagecell{37}{78}{12}{20}{pale}{katalog bloków}
+		\storagecell{78}{142}{12}{20}{pale}{bloki wewnątrz pliku}
+		\storagecell{2}{37}{20}{31}{white}{sygnatura, wersja,\\liczba bloków}
+		\storagecell{37}{78}{20}{31}{white}{\code{/backup}, \code{/data}, \ldots}
+		\storagecell{78}{105}{20}{31}{accent!17}{blok \code{/backup}}
+		\storagecell{105}{131}{20}{31}{white}{blok \code{/data}}
+		\storagecell{131}{142}{20}{31}{white}{\ldots}
+
+		\node[data caption,anchor=west] at (1,37) {Wpis katalogu dla \code{/backup}};
+		\storagecell{1}{29}{40}{47}{pale}{\code{LabelSet}}
+		\storagecell{29}{54}{40}{47}{pale}{zakres czasu}
+		\storagecell{54}{84}{40}{47}{pale}{offset w pliku}
+		\storagecell{84}{108}{40}{47}{pale}{liczba próbek}
+		\storagecell{108}{126}{40}{47}{pale}{CRC bloku}
+		\storagecell{1}{29}{47}{55}{white}{długość + bajty}
+		\storagecell{29}{54}{47}{55}{white}{$[t_{10}, t_{20}]$}
+		\storagecell{54}{84}{47}{55}{accent!17}{$o_{\mathrm{backup}}$}
+		\storagecell{84}{108}{47}{55}{white}{2}
+		\storagecell{108}{126}{47}{55}{white}{CRC32}
+
+		\node[data caption,anchor=west] at (1,60)
+		{Blok \code{/backup} pod offsetem $o_{\mathrm{backup}}$ liczonym od początku tego pliku};
+		\storagecell{1}{40}{63}{71}{pale}{\code{timestamp: u64}\\\code{value: f64}}
+		\storagecell{40}{56}{63}{71}{white}{$(t_{10},62.0)$}
+		\storagecell{56}{72}{63}{71}{white}{$(t_{20},88.0)$}
+		\node[data caption,anchor=west,align=left] at (75,67)
+		{16 bajtów na próbkę, little-endian.\\Katalog pozwala odczytać tylko pasujące bloki.};
+	\end{tikzpicture}
+\end{frame}
+
+\section{Od zapisu do zapytania}
+
+% 14 | 1:15 | 11:45--13:00
+\begin{frame}{Kto inicjuje zapis?}
+	\small
+	\begin{columns}[T]
+		\begin{column}{.47\linewidth}
+			\begin{block}{Push · passive ingest po stronie bazy}
+				Klient $\longrightarrow$ baza\par
+				Klient wysyła paczkę przez HTTP.
+			\end{block}
+		\end{column}
+		\begin{column}{.47\linewidth}
+			\begin{block}{Pull · active ingest}
+				Kolektor $\longrightarrow$ źródło\par
+				Kolektor sam odpytuje np. \code{/metrics}.
+			\end{block}
+		\end{column}
+	\end{columns}
+	\begin{block}{Nasz zapis · \code{POST /api/v1/write}}
+		Paczka Remote Write po zdekodowaniu\par\smallskip
+		\code{disk\_used\_percent\{host="backup-01",volume="/backup"\}}\par
+		Próbki: \firstpoint, \secondpoint{} \hfill \pointsunit
+	\end{block}
+\end{frame}
+
+% 15 | 1:15 | 13:00--14:15
+\begin{frame}{Ścieżka zapisu · od paczki HTTP do potwierdzenia}
+	\centering
+	\begin{tikzpicture}[x=.98mm,y=-1mm]
+		\node[path stage] (http) at (16,6) {HTTP};
+		\node[path stage] (index) at (16,19) {Indeks};
+		\node[path stage] (wal) at (16,32) {WAL};
+		\node[path stage] (ram) at (16,45) {RAM};
+		\node[path stage] (response) at (16,58) {HTTP 204};
+		\draw[flow] (http) -- (index);
+		\draw[flow] (index) -- (wal);
+		\draw[flow] (wal) -- (ram);
+		\draw[flow] (ram) -- (response);
+
+		\node[path detail] at (36,6) {Sprawdź nagłówki i zdekompresuj paczkę Snappy.\\
+			Z Protobufa odczytaj etykiety i próbki do \code{WriteBatch}.};
+		\node[path detail] at (36,19) {Znajdź szereg według pełnego \code{LabelSet} lub utwórz nowy.\\
+			W przykładzie oba pomiary należą do \code{SeriesId(7)}.};
+		\node[path detail] at (36,32) {Zbuforuj rekord z próbkami pod ID szeregu.\\
+			Dodaj etykiety przy pierwszym użyciu ID w danej generacji WAL.};
+		\node[path detail] at (36,45) {Dopisz próbki z czasem większym niż \code{newest} szeregu.\\
+			Po osiągnięciu limitu bufora wykonaj zrzut do segmentu.};
+		\node[path detail] at (36,58) {Odpowiedz po pomyślnej obsłudze paczki.\\
+			W trybie \code{written} poczekaj, aż zapis WAL osiągnie LSN rekordu.};
+	\end{tikzpicture}
+\end{frame}
+
+% 16 | 1:30 | 14:15--15:45
+\begin{frame}{Kiedy klient dostaje HTTP 204?}
+	\centering
+	\begin{tikzpicture}[x=1cm,y=1cm]
+		\foreach \x/\label in {0/Klient,3.1/Bufor WAL,6.55/System operacyjny,10.3/Nośnik} {
+				\node[component,minimum width=23mm] at (\x,0) {\label};
+				\draw[muted!55,dashed] (\x,-.52)--(\x,-2.92);
+			}
+		\draw[flow] (0,-.73)--node[edge label,above]{paczka} (3.1,-1);
+		\draw[flow] (3.1,-1.07)--node[edge label,above]{\code{none}} (0,-1.36);
+		\draw[flow] (3.1,-1.45)--node[edge label,above]{zapis pliku} (6.55,-1.73);
+		\draw[flow] (6.55,-1.82)--node[edge label,above]{\code{written}} (0,-2.20);
+		\draw[flow] (6.55,-2.48)--node[edge label,above]{synchronizacja} (10.3,-2.78);
+		\node[font=\scriptsize,anchor=east,text=muted] at (-.10,-1.36) {204};
+		\node[font=\scriptsize,anchor=east,text=muted] at (-.10,-2.20) {204};
+	\end{tikzpicture}
+	\par\vspace{1mm}
+	\small
+	\begin{tabular}{@{}lL{.76\linewidth}@{}}
+		\toprule
+		Awaria procesu   & Wpis pozostawiony w buforze procesu może przepaść. Wpis przekazany systemowi zostaje przy działającym hoście. \\
+		Utrata zasilania & Oba tryby mogą potwierdzić przed synchronizacją z nośnikiem.                                                  \\
+		\bottomrule
+	\end{tabular}
+\end{frame}
+
+% 17 | 1:15 | 15:45--17:00
+\begin{frame}{Ścieżka odczytu · od zapytania do wyniku}
+	\centering
+	\begin{tikzpicture}[x=.98mm,y=-1mm]
+		\node[path stage] (http) at (16,6) {HTTP};
+		\node[path stage] (index) at (16,19) {Indeks};
+		\node[path stage] (storage) at (16,32) {Magazyn};
+		\node[path stage] (promql) at (16,45) {PromQL};
+		\node[path stage] (response) at (16,58) {HTTP 200};
+		\draw[flow] (http) -- (index);
+		\draw[flow] (index) -- (storage);
+		\draw[flow] (storage) -- (promql);
+		\draw[flow] (promql) -- (response);
+
+		\node[path detail] at (36,6) {\code{/api/v1/query\_range} przyjmuje PromQL z Grafany.\\
+			Rozpoznaj selektor i sprawdź parametry \code{start}, \code{end}, \code{step}.};
+		\node[path detail] at (36,19) {Przetnij listy ID dla metryki i etykiet z selektora.\\
+			W przykładzie zostaje szereg woluminu \code{/backup}.};
+		\node[path detail] at (36,32) {Wybierz segmenty, sprawdzając ID i zakres czasu.\\
+			Połącz próbki z dysku i RAM w jeden wektor na szereg.};
+		\node[path detail] at (36,45) {Dla każdej chwili wyznaczonej przez \code{step} wybierz okno.\\
+			Oblicz wynik, np. średnią, osobno dla każdego szeregu.};
+		\node[path detail] at (36,58) {Zwróć do Grafany JSON z etykietami i parami czas–wartość.\\
+			Czas w odpowiedzi to Unix w sekundach.};
+	\end{tikzpicture}
+\end{frame}
+
+% 18 | 2:00 | 17:00--19:00
+\begin{frame}{Jak czytać zapytanie w naszym podzbiorze PromQL?}
+	\small
+	\begin{block}{Przykład}
+		\code{avg\_over\_time(disk\_used\_percent\{host="backup-01",volume="/backup"\}[30m])}
+	\end{block}
+	\begin{tabular}{@{}L{.49\linewidth}L{.47\linewidth}@{}}
+		\toprule
+		Fragment                                     & Znaczenie                                  \\
+		\midrule
+		\code{disk\_used\_percent}                   & Wybierz metrykę.                           \\[1.5mm]
+		\code{\{host="backup-01",volume="/backup"\}} & Wybierz host i wolumin.                    \\[1.5mm]
+		\code{[30m]}                                 & Weź próbki z ostatnich 30 min.             \\[1.5mm]
+		\code{avg\_over\_time(...)}                  & Policz średnią osobno dla każdego szeregu. \\
+		\bottomrule
+	\end{tabular}
+	\par\vspace{2mm}
+	\code{max\_over\_time(...)} pokazuje najwyższą próbkę w oknie. Jak blisko byliśmy limitu?
+\end{frame}
+
+% 19 | czas do ustalenia
+\begin{frame}{Parser PromQL}
+	\centering
+	\begin{tikzpicture}[x=1mm,y=1mm]
+		\node[component,minimum width=30mm] (text) at (16,0) {Tekst PromQL};
+		\node[data heading,minimum width=29mm,minimum height=10mm] (parse) at (53,0) {\code{parse()}};
+		\node[component,minimum width=20mm] (expr) at (86,0) {\code{Expr}};
+		\node[component,minimum width=33mm] (engine) at (120,0) {Wykonanie};
+		\draw[flow] (text) -- (parse);
+		\draw[flow] (parse) -- (expr);
+		\draw[flow] (expr) -- (engine);
+	\end{tikzpicture}
+	\par\vspace{5mm}
+	\small Ręczny parser obsługuje skalary, selektory i wywołania funkcji okna.\par\smallskip
+	\code{Expr::Window \{ function, selector, duration \}}
+\end{frame}
+
+% 20 | 1:00 | 19:00--20:00 + czas slajdu o parserze
+\begin{frame}{Metryki silnika w Grafanie}
+	\begin{columns}[c,onlytextwidth]
+		\begin{column}{.54\linewidth}
+			\centering
+			\includegraphics[width=\linewidth,height=.79\textheight,keepaspectratio]{grafana dashboard.png}
+		\end{column}
+		\begin{column}{.42\linewidth}
+			\begin{itemize}
+				\setlength{\itemsep}{3mm}
+				\item \textbf{Readiness} pokazuje gotowość bazy do pracy.
+				\item \textbf{RAM buffer samples} rośnie w miarę napływu próbek i opada po zrzucie.
+				\item \textbf{Ingestion throughput} i \textbf{latency} pozwalają śledzić tempo zapisu i czas obsługi.
+			\end{itemize}
+		\end{column}
+	\end{columns}
+\end{frame}
+
+\section{Zakończenie}
+
+% 21 | 1:00 | 20:00--21:00 + czas slajdu o parserze
+\begin{frame}{Co zbudowaliśmy?}
+	\begin{itemize}
+		\setlength{\itemsep}{3mm}
+		\item Jednowęzłową bazę szeregów czasowych w Rust.
+		\item Zapis przez Remote Write, świeże próbki w RAM i historię w segmentach.
+		\item Odczyt po etykietach i czasie oraz agregacje PromQL dostępne z Grafany.
+	\end{itemize}
+	\vspace{7mm}
+	\centering{\Large\color{accent}\bfseries Dziękujemy za uwagę}
+\end{frame}
+
+\end{document}
