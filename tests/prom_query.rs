@@ -287,3 +287,94 @@ async fn health_scalar_empty_and_errors() {
         );
     }
 }
+
+#[tokio::test]
+async fn range_query_rejects_more_than_one_million_result_points() {
+    let db = Arc::new(Db::new());
+    db.write(WriteBatch {
+        series: (0..100)
+            .map(|host| {
+                let host = host.to_string();
+                (
+                    LabelSet::from_pairs([("__name__", "temperature"), ("host", host.as_str())]),
+                    vec![Sample::new(0, 7.0)],
+                )
+            })
+            .collect(),
+    })
+    .unwrap();
+    let app = router(db);
+
+    // Each of 100 series contributes 10,001 points within the default lookback.
+    let (status, body) = request_json(
+        &app,
+        "/api/v1/query_range?query=temperature&start=0&end=10&step=1ms",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["status"], "error");
+    assert_eq!(body["error"], "query exceeds 1000000 result points");
+
+    let (status, body) = request_json(
+        &app,
+        "/api/v1/query_range?query=temperature%7Bhost%3D%220%22%7D&start=0&end=0&step=1ms",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"]["result"],
+        json!([{"metric":{"__name__":"temperature","host":"0"},"values":[[0.0,"7"]]}])
+    );
+}
+
+#[tokio::test]
+async fn range_aggregations_use_the_same_window_across_disk_and_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Db::open(dir.path(), 4).unwrap());
+    let series = |host, samples: &[(u64, f64)]| {
+        (
+            LabelSet::from_pairs([("__name__", "temperature"), ("host", host)]),
+            samples.iter().map(|&(t, v)| Sample::new(t, v)).collect(),
+        )
+    };
+    db.write(WriteBatch {
+        series: vec![
+            series("a", &[(0, 100.0), (1000, 4.0)]),
+            series("b", &[(0, 200.0), (1000, 8.0)]),
+        ],
+    })
+    .unwrap();
+    db.write(WriteBatch {
+        series: vec![series("a", &[(3000, 2.0)]), series("b", &[(3000, 6.0)])],
+    })
+    .unwrap();
+    let app = router(db);
+    for (function, a, b, next_a, next_b) in [
+        ("avg", "3", "7", "2", "6"),
+        ("min", "2", "6", "2", "6"),
+        ("max", "4", "8", "2", "6"),
+        ("sum", "6", "14", "2", "6"),
+        ("count", "2", "2", "1", "1"),
+    ] {
+        // At t=3 the window is (0, 3], at t=4 it is (1, 4], and at t=6 it is empty.
+        let uri = format!(
+            "/api/v1/query_range?query={function}_over_time%28temperature%5B3s%5D%29&start=3&end=6&step=1s"
+        );
+        let (status, mut body) = request_json(&app, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["data"]["result"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|series| series["metric"]["host"].as_str().unwrap().to_owned());
+        assert_eq!(
+            body,
+            json!({"status":"success","data":{"resultType":"matrix","result":[
+                {"metric":{"host":"a"},"values":[[3.0,a],[4.0,next_a],[5.0,next_a]]},
+                {"metric":{"host":"b"},"values":[[3.0,b],[4.0,next_b],[5.0,next_b]]}
+            ]}}),
+            "{function}"
+        );
+    }
+}
