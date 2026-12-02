@@ -2,6 +2,7 @@ use super::buffer::Taken;
 use super::lsn::Lsn;
 use super::segment::ActiveSegment;
 use super::{Shared, WalConfig};
+use crate::metrics::Metric;
 use std::io;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex};
@@ -115,7 +116,7 @@ impl Threads {
             thread::park_timeout(cfg.flush_interval);
         }
 
-        seg.sync().unwrap_or_else(|e| fatal("final fdatasync", &e));
+        sync(shared, "final fdatasync", || seg.sync());
     }
 
     fn sync_loop(shared: &Shared, cfg: &WalConfig) {
@@ -133,7 +134,7 @@ impl Threads {
             let w = shared.progress.written();
             if w > last {
                 let file = Arc::clone(&shared.sync_file.lock().unwrap());
-                file.sync_data().unwrap_or_else(|e| fatal("fdatasync", &e));
+                sync(shared, "fdatasync", || file.sync_data());
                 last = w;
             }
         }
@@ -154,6 +155,7 @@ fn write_batch(
     seg.write(spare, cfg.writeback)
         .unwrap_or_else(|e| fatal("write", &e));
 
+    shared.metrics.set(Metric::WalActiveBytes, seg.written());
     shared.progress.publish_written(end);
 
     spare.clear();
@@ -165,16 +167,24 @@ fn write_batch(
 fn rotate(seg: &mut ActiveSegment, shared: &Shared, cfg: &WalConfig) -> u64 {
     let closed = seg.info.id;
 
-    seg.sync()
-        .unwrap_or_else(|e| fatal("fdatasync on rotation", &e));
+    sync(shared, "fdatasync on rotation", || seg.sync());
 
     *seg = ActiveSegment::create(&cfg.dir, closed + 1)
         .unwrap_or_else(|e| fatal("segment creation", &e));
 
     *shared.sync_file.lock().unwrap() = seg.file();
     shared.active_segment.store(closed + 1, Relaxed);
+    shared.metrics.set(Metric::WalActiveBytes, 0);
+    shared.metrics.add(Metric::WalRotations, 1);
 
     closed
+}
+
+fn sync(shared: &Shared, operation: &str, sync_file: impl FnOnce() -> io::Result<()>) {
+    let started = Instant::now();
+    sync_file().unwrap_or_else(|error| fatal(operation, &error));
+    shared.metrics.time(Metric::WalSyncTime, started.elapsed());
+    shared.metrics.add(Metric::WalSyncs, 1);
 }
 
 fn fatal(what: &str, e: &io::Error) -> ! {

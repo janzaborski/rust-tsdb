@@ -3,6 +3,9 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use crate::metrics::{EngineMetrics, Metric};
 
 use crate::model::{LabelSet, Matcher, Sample, SeriesId, TimeRange};
 use crate::storage::segment::SegmentStore;
@@ -13,6 +16,15 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteBatch {
     pub series: Vec<(LabelSet, Vec<Sample>)>,
+}
+
+impl WriteBatch {
+    pub(crate) fn sample_count(&self) -> u64 {
+        self.series
+            .iter()
+            .map(|(_, samples)| samples.len() as u64)
+            .sum()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +63,9 @@ pub struct Db {
     index: SharedIndex,
     generation: RwLock<u64>,
     buffered_samples: AtomicUsize,
+    active_samples: AtomicUsize,
+    flushing_samples: AtomicUsize,
+    pub(crate) metrics: Arc<EngineMetrics>,
     max_buffer_samples: usize,
     failed: AtomicBool,
     persistence: Option<Persistence>,
@@ -64,6 +79,9 @@ impl Default for Db {
             index: SharedIndex::default(),
             generation: RwLock::new(1),
             buffered_samples: AtomicUsize::new(0),
+            active_samples: AtomicUsize::new(0),
+            flushing_samples: AtomicUsize::new(0),
+            metrics: Arc::default(),
             max_buffer_samples: 100000,
             failed: AtomicBool::new(false),
             persistence: None,
@@ -94,8 +112,10 @@ impl Db {
         if max_buffer_samples == 0 {
             return Err(DbError::InvalidBufferSize);
         }
+        let metrics = Arc::new(EngineMetrics::default());
         let mut index = Index::new();
-        let (disk, latest) = SegmentStore::open(path.as_ref(), &mut index)?;
+        let (disk, latest) =
+            SegmentStore::open_with_metrics(path.as_ref(), &mut index, Arc::clone(&metrics))?;
         for (id, timestamp) in latest {
             if let Some(series) = index.get(id) {
                 series.lock().restore_newest(timestamp);
@@ -106,7 +126,9 @@ impl Db {
             index: &mut index,
             buffered_samples: 0,
         };
-        let wal = Wal::open(wal, &mut replay)?;
+        let wal = Wal::open_with_metrics(wal, &mut replay, Arc::clone(&metrics))?;
+        metrics.set(Metric::ReplaySamples, replay.buffered_samples as u64);
+        let active_samples = AtomicUsize::new(replay.buffered_samples);
         let buffered_samples = AtomicUsize::new(replay.buffered_samples);
         let replayed = wal.recovery().last_segment;
         let writer = wal.writer();
@@ -119,6 +141,9 @@ impl Db {
             index,
             generation: RwLock::new(1),
             buffered_samples,
+            active_samples,
+            flushing_samples: AtomicUsize::new(0),
+            metrics,
             max_buffer_samples,
             failed: AtomicBool::new(false),
             persistence: Some(persistence),
@@ -135,6 +160,18 @@ impl Db {
     }
 
     pub fn write(&self, batch: WriteBatch) -> Result<Lsn, DbError> {
+        let started = Instant::now();
+        self.metrics.add(Metric::Offered, batch.sample_count());
+        let result = self.write_batch(batch);
+        self.metrics.time(Metric::WriteTime, started.elapsed());
+        self.metrics.add(Metric::Writes, 1);
+        if result.is_err() {
+            self.metrics.add(Metric::WriteErrors, 1);
+        }
+        result
+    }
+
+    fn write_batch(&self, batch: WriteBatch) -> Result<Lsn, DbError> {
         if self.failed.load(Ordering::Relaxed) {
             return Err(DbError::StorageFailed);
         }
@@ -167,29 +204,49 @@ impl Db {
             series.lock().mark_logged(*generation);
         }
 
-        let mut accepted = 0;
+        let (mut accepted, mut duplicate, mut out_of_order) = (0, 0, 0);
         for (series, samples) in entries {
             let mut series = series.lock();
+            let mut added = 0;
             for s in samples {
                 if series.append(s) {
-                    accepted += 1;
+                    added += 1;
+                } else if series.newest() == Some(s.timestamp) {
+                    duplicate += 1;
+                } else {
+                    out_of_order += 1;
                 }
             }
+            // Publish occupancy before a concurrent flush can take these samples.
+            self.active_samples.fetch_add(added, Ordering::Relaxed);
+            self.buffered_samples.fetch_add(added, Ordering::Relaxed);
+            accepted += added;
         }
 
         drop(generation);
+        self.metrics.add(Metric::Accepted, accepted as u64);
+        self.metrics.add(Metric::Duplicate, duplicate);
+        self.metrics.add(Metric::OutOfOrder, out_of_order);
 
-        let total = self.buffered_samples.fetch_add(accepted, Ordering::Relaxed) + accepted;
-        if total >= self.max_buffer_samples {
+        if self.buffered_samples.load(Ordering::Relaxed) >= self.max_buffer_samples {
             self.flush_if_at_least(self.max_buffer_samples)?;
         }
         Ok(lsn)
     }
 
     pub async fn wait(&self, lsn: Lsn) {
-        if let Some(wal) = &self.wal {
+        if let Some(wal) = &self.wal
+            && self.durability != Durability::None
+        {
+            let started = Instant::now();
             wal.wait(lsn, self.durability).await;
+            self.metrics.time(Metric::WaitTime, started.elapsed());
+            self.metrics.add(Metric::Waits, 1);
         }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        !self.failed.load(Ordering::Relaxed)
     }
 
     pub fn flush(&self) -> Result<(), DbError> {
@@ -208,6 +265,17 @@ impl Db {
             return Ok(());
         }
 
+        let started = Instant::now();
+        let result = self.flush_to_disk(p, &mut disk);
+        self.metrics.time(Metric::FlushTime, started.elapsed());
+        self.metrics.add(Metric::Flushes, 1);
+        if result.is_err() {
+            self.metrics.add(Metric::FlushErrors, 1);
+        }
+        result
+    }
+
+    fn flush_to_disk(&self, p: &Persistence, disk: &mut SegmentStore) -> Result<(), DbError> {
         let ticket = {
             let mut generation = self.generation.write().unwrap();
             let ticket = p.wal.mark_cut()?;
@@ -221,24 +289,86 @@ impl Db {
             .series(&[])
             .into_iter()
             .filter_map(|s| {
-                let samples = s.lock().take_samples();
+                let samples = {
+                    let mut state = s.lock();
+                    let samples = state.take_samples();
+                    self.active_samples
+                        .fetch_sub(samples.len(), Ordering::Relaxed);
+                    self.flushing_samples
+                        .fetch_add(samples.len(), Ordering::Relaxed);
+                    samples
+                };
                 taken += samples.len();
                 (!samples.is_empty()).then_some((s, samples))
             })
             .collect();
 
-        if let Err(e) = disk.flush(&table) {
+        let result = disk.flush(&table);
+        drop(table);
+        self.flushing_samples.fetch_sub(taken, Ordering::Relaxed);
+        if let Err(e) = result {
             self.failed.store(true, Ordering::Relaxed);
             return Err(e.into());
         }
         self.buffered_samples.fetch_sub(taken, Ordering::Relaxed);
+        self.metrics.add(Metric::Flushed, taken as u64);
         let cut = p.wal.wait_cut(ticket);
         p.wal.remove_through(cut)?;
 
         Ok(())
     }
 
+    pub(crate) fn metric_index_counts(&self) -> (usize, usize) {
+        self.index.metric_counts()
+    }
+
+    pub(crate) fn metric_buffer_counts(&self) -> (usize, usize, usize) {
+        (
+            self.active_samples.load(Ordering::Relaxed),
+            self.flushing_samples.load(Ordering::Relaxed),
+            self.max_buffer_samples,
+        )
+    }
+
+    pub(crate) fn metric_wal_progress(&self) -> Option<(usize, u64, u64, usize)> {
+        self.wal.as_ref().map(WalWriter::metric_progress)
+    }
+
+    pub(crate) fn catalog(&self, label: Option<&str>) -> Vec<String> {
+        self.index.catalog(label)
+    }
+
+    pub(crate) fn series_labels(&self, matchers: &[Matcher]) -> Vec<Arc<LabelSet>> {
+        self.index
+            .series(matchers)
+            .into_iter()
+            .map(|series| Arc::clone(&series.labels))
+            .collect()
+    }
+
     pub fn query(
+        &self,
+        matchers: &[Matcher],
+        range: TimeRange,
+    ) -> Result<Vec<SeriesResult>, DbError> {
+        let started = Instant::now();
+        let result = self.query_range(matchers, range);
+        self.metrics.time(Metric::QueryTime, started.elapsed());
+        self.metrics.add(Metric::Queries, 1);
+        match &result {
+            Ok(series) => {
+                self.metrics.add(Metric::Matched, series.len() as u64);
+                self.metrics.add(
+                    Metric::Returned,
+                    series.iter().map(|s| s.samples.len() as u64).sum(),
+                );
+            }
+            Err(_) => self.metrics.add(Metric::QueryErrors, 1),
+        }
+        result
+    }
+
+    fn query_range(
         &self,
         matchers: &[Matcher],
         range: TimeRange,
@@ -518,6 +648,47 @@ mod tests {
             db.query(&[], TimeRange::new(100, 100)).unwrap()[0].samples,
             vec![Sample::new(100, 1.0)]
         );
+    }
+
+    #[test]
+    fn concurrent_flushes_keep_sample_accounting_balanced() {
+        let dir = TestDir::new();
+        let db = Db::open(&dir.0, 16).unwrap();
+        let start = Barrier::new(3);
+
+        thread::scope(|scope| {
+            for host in ["a", "b"] {
+                let db = &db;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for timestamp in 1..=64 {
+                        db.write(WriteBatch {
+                            series: vec![(labels(host), vec![Sample::new(timestamp, 1.0)])],
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+
+            start.wait();
+            for _ in 0..16 {
+                db.flush().unwrap();
+                let (active, flushing, _) = db.metric_buffer_counts();
+                assert!(active <= 128);
+                assert!(flushing <= 128);
+                thread::yield_now();
+            }
+        });
+
+        let (active, flushing, _) = db.metric_buffer_counts();
+        assert_eq!(db.buffered_samples.load(Ordering::Relaxed), active);
+        assert_eq!(flushing, 0);
+        db.flush().unwrap();
+        assert_eq!(db.metric_buffer_counts(), (0, 0, 16));
+        assert_eq!(db.buffered_samples.load(Ordering::Relaxed), 0);
+        let series = db.query(&[], TimeRange::new(1, 64)).unwrap();
+        assert_eq!(series.iter().map(|s| s.samples.len()).sum::<usize>(), 128);
     }
 
     #[test]

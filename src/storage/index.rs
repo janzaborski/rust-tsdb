@@ -228,6 +228,28 @@ impl SharedIndex {
             .collect()
     }
 
+    pub(crate) fn metric_counts(&self) -> (usize, usize) {
+        let index = self.read();
+        let names = index
+            .postings
+            .entries
+            .get("__name__")
+            .map_or(0, |entry| entry.values.len());
+        (index.forward.len(), names)
+    }
+
+    pub(crate) fn catalog(&self, label: Option<&str>) -> Vec<String> {
+        let index = self.read();
+        let entries = &index.postings.entries;
+        match label {
+            None => entries.keys().cloned().collect(),
+            Some(label) => entries
+                .get(label)
+                .map(|entry| entry.values.keys().cloned().collect())
+                .unwrap_or_default(),
+        }
+    }
+
     fn read(&self) -> RwLockReadGuard<'_, Index> {
         self.inner.read().unwrap()
     }

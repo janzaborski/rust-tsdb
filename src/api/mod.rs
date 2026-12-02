@@ -1,13 +1,15 @@
 mod decode;
+mod prom;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::db::{Db, DbError, SeriesResult, WriteBatch};
+use crate::metrics::Metric;
 use crate::model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange};
 use crate::storage::wal::WalError;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Query, State},
     http::{HeaderMap, StatusCode, header},
@@ -17,13 +19,54 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub const DEFAULT_QUERY_LOOKBACK_MS: u64 = 300_000;
+
 pub fn router(db: Arc<Db>) -> Router {
+    router_with_query_lookback(db, DEFAULT_QUERY_LOOKBACK_MS)
+}
+
+/// Builds the router with a plain metric selector lookback in milliseconds.
+/// Zero requires a sample at the evaluation timestamp.
+pub fn router_with_query_lookback(db: Arc<Db>, lookback_ms: u64) -> Router {
     Router::new()
+        .route(
+            "/api/v1/query",
+            get(prom::instant_get).post(prom::instant_post),
+        )
+        .route(
+            "/api/v1/query_range",
+            get(prom::range_get).post(prom::range_post),
+        )
+        .route("/api/v1/status/buildinfo", get(prom::buildinfo))
+        .route(
+            "/api/v1/labels",
+            get(prom::labels_get).post(prom::labels_post),
+        )
+        .route("/api/v1/label/{name}/values", get(prom::label_values))
+        .route("/api/v1/metadata", get(prom::metadata))
+        .route("/healthz", get(|| async { StatusCode::OK }))
+        .route("/readyz", get(prom::ready))
+        .route("/metrics", get(engine_metrics))
         .route("/api/v1/write", post(remote_write))
         .route("/debug/write_json", post(write_json))
         .route("/debug/read", get(read))
+        .layer(Extension(prom::QueryLookback(lookback_ms)))
         .layer(DefaultBodyLimit::max(decode::MAX_COMPRESSED))
         .with_state(db)
+}
+
+async fn engine_metrics(State(db): State<Arc<Db>>) -> Response {
+    match tokio::task::spawn_blocking(move || db.render_engine_metrics()).await {
+        Ok(body) => (
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            body,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn remote_write(State(db): State<Arc<Db>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -63,6 +106,7 @@ fn check_remote_headers(headers: &HeaderMap) -> Result<(), (StatusCode, String)>
 }
 
 async fn write(db: &Db, batch: WriteBatch) -> Response {
+    db.metrics.add(Metric::ClientSamples, batch.sample_count());
     match db.write(batch) {
         Ok(lsn) => {
             db.wait(lsn).await;

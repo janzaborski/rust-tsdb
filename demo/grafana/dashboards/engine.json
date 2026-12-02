@@ -1,0 +1,117 @@
+{
+  "uid": "tsdb-engine",
+  "title": "TSDB Engine Metrics",
+  "description": "Engine counters and gauges sampled by TSDB into its own time-series storage.",
+  "schemaVersion": 39,
+  "version": 2,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "5s",
+      "10s",
+      "30s",
+      "1m",
+      "5m"
+    ]
+  },
+  "panels": [
+    {
+      "id": 4,
+      "title": "Readiness",
+      "type": "stat",
+      "gridPos": {"x": 0, "y": 0, "w": 6, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "tsdb"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "mappings": [{"type": "value", "options": {"0": {"text": "Unavailable", "color": "red"}, "1": {"text": "Ready", "color": "green"}}}]}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "tsdb_engine_ready", "editorMode": "code", "range": false, "instant": true, "legendFormat": "Readiness", "exemplar": false}
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Ingestion throughput",
+      "type": "timeseries",
+      "gridPos": {"x": 6, "y": 0, "w": 9, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "tsdb"},
+      "fieldConfig": {"defaults": {"unit": "cps", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "B", "expr": "tsdb_engine_samples_accepted_per_second", "editorMode": "code", "range": true, "instant": false, "legendFormat": "Accepted", "exemplar": false},
+        {"refId": "C", "expr": "tsdb_engine_http_samples_submitted_per_second", "editorMode": "code", "range": true, "instant": false, "legendFormat": "Client HTTP submissions", "exemplar": false}
+      ],
+      "description": "Accepted samples include TSDB's own telemetry. Client submissions count samples in decoded HTTP writes."
+    },
+    {
+      "id": 7,
+      "title": "RAM buffer samples",
+      "type": "timeseries",
+      "gridPos": {"x": 15, "y": 0, "w": 9, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "tsdb"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "tsdb_engine_buffered_samples", "editorMode": "code", "range": true, "instant": false, "legendFormat": "Active", "exemplar": false},
+        {"refId": "C", "expr": "tsdb_engine_buffer_flush_threshold_samples", "editorMode": "code", "range": true, "instant": false, "legendFormat": "Flush threshold", "exemplar": false}
+      ],
+      "description": "The threshold triggers a flush. Concurrent writes can push the buffer above it."
+    },
+    {
+      "id": 11,
+      "title": "Process resident memory",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "tsdb"},
+      "fieldConfig": {"defaults": {"unit": "bytes", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "tsdb_engine_process_resident_memory_bytes", "editorMode": "code", "range": true, "instant": false, "legendFormat": "Resident", "exemplar": false}
+      ]
+    },
+    {
+      "id": 18,
+      "title": "Mean write and query latency",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "tsdb"},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "B", "expr": "tsdb_engine_write_mean_seconds", "editorMode": "code", "range": true, "instant": false, "legendFormat": "Engine write", "exemplar": false},
+        {"refId": "A", "expr": "tsdb_engine_query_mean_seconds", "editorMode": "code", "range": true, "instant": false, "legendFormat": "Storage query", "exemplar": false}
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Write and query errors per second",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 16, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "tsdb"},
+      "fieldConfig": {"defaults": {"unit": "cps", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "B", "expr": "tsdb_engine_write_errors_per_second", "editorMode": "code", "range": true, "instant": false, "legendFormat": "Write errors", "exemplar": false},
+        {"refId": "A", "expr": "tsdb_engine_query_errors_per_second", "editorMode": "code", "range": true, "instant": false, "legendFormat": "Query errors", "exemplar": false}
+      ]
+    },
+    {
+      "id": 22,
+      "title": "Disk segment size",
+      "type": "timeseries",
+      "gridPos": {"x": 8, "y": 16, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "tsdb"},
+      "fieldConfig": {"defaults": {"unit": "bytes", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "tsdb_engine_segment_bytes", "editorMode": "code", "range": true, "instant": false, "legendFormat": "Segment size", "exemplar": false}
+      ]
+    },
+    {
+      "id": 30,
+      "title": "WAL backlog",
+      "type": "timeseries",
+      "gridPos": {"x": 16, "y": 16, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "tsdb"},
+      "fieldConfig": {"defaults": {"unit": "bytes", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "B", "expr": "tsdb_engine_wal_backlog_bytes", "editorMode": "code", "range": true, "instant": false, "legendFormat": "Pending file write", "exemplar": false}
+      ]
+    }
+  ]
+}

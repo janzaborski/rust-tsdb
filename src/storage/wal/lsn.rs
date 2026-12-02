@@ -55,7 +55,11 @@ impl Progress {
     }
 
     pub fn has_waiters(&self) -> bool {
-        self.waiters.load(Relaxed) > 0
+        self.waiter_count() > 0
+    }
+
+    pub fn waiter_count(&self) -> usize {
+        self.waiters.load(Relaxed)
     }
 
     pub fn unpark_flusher(&self) {

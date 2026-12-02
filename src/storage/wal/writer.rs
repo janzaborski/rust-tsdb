@@ -58,7 +58,19 @@ impl WalWriter {
     }
 
     pub fn backlog_bytes(&self) -> u64 {
-        self.shared.buffer.end().0 - self.shared.progress.written().0
+        let written = self.shared.progress.written().0;
+        self.shared.buffer.end().0 - written
+    }
+
+    pub(crate) fn metric_progress(&self) -> (usize, u64, u64, usize) {
+        let written = self.shared.progress.written().0;
+        let (queued, appended) = self.shared.buffer.metric_progress();
+        (
+            queued,
+            appended,
+            written,
+            self.shared.progress.waiter_count(),
+        )
     }
 
     fn append_with(&self, fill: impl FnOnce(&mut RecordEncoder<'_>)) -> Result<Lsn, WalError> {
