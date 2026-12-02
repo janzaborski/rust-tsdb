@@ -1,0 +1,288 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[polish]{babel}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{lmodern,microtype}
+\DisableLigatures{encoding = T1, family = lmtt}
+\usepackage{array,longtable,booktabs,tabularx}
+\usepackage[hidelinks,unicode]{hyperref}
+\usepackage{xurl}
+\usepackage{bookmark}
+\usepackage{enumitem}
+
+\hypersetup{
+  pdftitle={Implementacja bazy danych szeregów czasowych w języku Rust - lab 4},
+  pdfauthor={Hubert Błonowski, Jan Zaborski}
+}
+\setlength{\emergencystretch}{2em}
+\setlength{\parskip}{0.35em}
+\setlength{\parindent}{0pt}
+\setlist{itemsep=0.15em,topsep=0.3em}
+\renewcommand{\arraystretch}{1.18}
+\setlength{\tabcolsep}{4pt}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\code}[1]{\expandafter\nolinkurl\expandafter{\detokenize{#1}}}
+
+\begin{document}
+\raggedbottom
+\hypersetup{pageanchor=false}
+\begin{titlepage}
+	\centering
+	{\large Politechnika Warszawska\\
+		Wydział Matematyki i Nauk Informacyjnych\par}
+	\vspace{2.1cm}
+	{\Large Projekt zespołowy -- laboratorium 4\par}
+	\vspace{1.2cm}
+	{\huge\bfseries Implementacja bazy danych\\
+		szeregów czasowych\\w języku Rust\par}
+	\vspace{1.1cm}
+	{\LARGE Testy i odzyskiwanie danych\\
+		po awarii\par}
+	\vspace{1.4cm}
+	\begin{tabular}{rl}
+		Autorzy:          & Hubert Błonowski       \\ & Jan Zaborski\\[.5em]
+		Promotor:         & mgr inż. Paweł Sobótka \\[.5em]
+		Wersja dokumentu: & 1.0                    \\
+		Data:             & 2 grudnia 2026 r.
+	\end{tabular}
+	\vfill
+	\url{https://github.com/janzaborski/rust-tsdb}
+	\vspace{.8cm}
+\end{titlepage}
+\hypersetup{pageanchor=true}
+\pagenumbering{arabic}
+
+\section*{Wstęp}
+
+Raport omawia testy bazy danych szeregów czasowych napisanej w Rust.
+Sprawdziliśmy kilka scenariuszy uwzględniających próby odtworzenia bazy po nagłym
+zatrzymaniu procesu, zapis i odczyt przez HTTP, zapytania PromQL oraz zachowanie serwera przy
+błędach. Na końcu porównujemy pokrycie kodu przed i po rozszerzeniu zestawu testów.
+
+\section{Odzyskiwanie danych po awarii procesu}
+
+Testy w \code{tests/server_recovery.rs} uruchamiają serwer jako osobny proces
+i wysyłają do niego żądania HTTP przez lokalny interfejs sieciowy.
+
+\subsection{Odzyskanie potwierdzonych próbek wyłącznie z WAL}
+
+\begin{enumerate}
+	\item Uruchomiliśmy serwer z tymczasowym katalogiem danych, trybem
+	      \texttt{--durability written} i progiem zrzutu 100 próbek.
+	      W tym trybie odpowiedź na zapis następuje po przekazaniu wpisu
+	      WAL do systemu operacyjnego.
+	\item Wysłaliśmy dwie paczki zawierające
+	      łącznie cztery próbki w dwóch szeregach. Bezpośrednio po drugiej
+	      odpowiedzi HTTP~\code{204} wysłaliśmy \code{SIGKILL} i sprawdziliśmy,
+	      że proces zakończył się wskutek tego sygnału.
+	\item Przed ponownym uruchomieniem sprawdziliśmy katalog danych. Zawierał
+	      niepusty plik WAL, a liczba zatwierdzonych segmentów danych wynosiła zero.
+	\item Po uruchomieniu serwera z tym samym katalogiem odczyt
+	      zwrócił wszystkie cztery próbki
+	      z oczekiwanymi etykietami, znacznikami czasu i wartościami.
+	      Metryka \code{tsdb_engine_wal_recovered_samples} wskazała 4.
+\end{enumerate}
+
+Eksperyment potwierdził odzyskanie próbek z WAL po awarii procesu bazy
+przy nadal działającym systemie operacyjnym.
+
+\subsection{Awaria po zrzucie bufora}
+
+\begin{enumerate}
+	\item Ustawiliśmy próg zrzutu na dwie próbki. Po drugim zapisie powstał
+	      segment danych, a starszy plik WAL został usunięty.
+	\item Zapisaliśmy trzecią próbkę i po potwierdzeniu zapisu wysłaliśmy
+	      \code{SIGKILL}.
+	\item Po restarcie odczyt zwrócił wszystkie trzy próbki. Metryka
+	      odzyskiwania wskazała jedną próbkę odtworzoną z WAL.
+	\item Zapisaliśmy czwartą próbkę, ponownie wysłaliśmy \code{SIGKILL}
+	      i po restarcie odczytaliśmy wszystkie cztery próbki.
+\end{enumerate}
+
+\subsection{Ponowne odtworzenie starszego WAL}
+
+\begin{enumerate}
+	\item Powtórzyliśmy scenariusz ze zrzutem bufora. Przed zrzutem
+	      zachowaliśmy kopię pliku WAL z pierwszą próbką.
+	\item Po \code{SIGKILL} przywróciliśmy kopię. Pierwsza próbka była
+	      wtedy zapisana zarówno w segmencie danych, jak i w WAL.
+	\item Po restarcie każda próbka wystąpiła w odczycie dokładnie raz.
+	      Metryka odzyskiwania wskazała jedną próbkę, zapisaną po zrzucie.
+\end{enumerate}
+
+Eksperyment potwierdził poprawne odtworzenie próbek z WAL, nawet jeśli starszy plik WAL
+zawiera próbki już zapisane w segmencie danych.
+
+\subsection{Niepełny koniec najnowszego WAL}
+
+\begin{enumerate}
+	\item Po potwierdzeniu zapisu dwóch próbek zakończyliśmy proces
+	      sygnałem \code{SIGKILL}.
+	\item Do najnowszego WAL dopisaliśmy pełny nagłówek rekordu i trzy
+	      z ośmiu bajtów danych zadeklarowanych w nagłówku.
+	\item Po restarcie odczyt zwrócił obie próbki, a metryka obcięcia
+	      wskazała długość całego dopisanego fragmentu.
+	\item Zapisaliśmy trzecią próbkę. Po kolejnym \code{SIGKILL} i restarcie
+	      odczyt zwrócił trzy próbki, a metryka obcięcia wskazała zero.
+\end{enumerate}
+
+Eksperyment potwierdził, że niepełny rekord w najnowszym WAL jest poprawnie ignorowany.
+
+\subsection{Błędna suma kontrolna w starszym WAL}
+
+\begin{enumerate}
+	\item Zapisaliśmy próbkę i zakończyliśmy proces sygnałem \code{SIGKILL}.
+	\item Zmieniliśmy ostatni bajt zapisanego rekordu i utworzyliśmy
+	      pusty plik WAL o kolejnym numerze.
+	\item Przy restarcie serwer zgłosił błąd sumy kontrolnej i zakończył
+	      się z kodem~1 przed rozpoczęciem nasłuchiwania HTTP.
+\end{enumerate}
+
+Eksperyment potwierdził, że WAL poprawnie obsługuje uszkodzone pliki
+i nie dopuszcza do odtworzenia próbek z błędną sumą kontrolną.
+
+\subsection{Kontrolowane zatrzymanie i zrzut bufora}
+
+\begin{enumerate}
+	\item W trybie \code{none} zapisaliśmy dwie próbki przy progu zrzutu
+	      równym 100. Liczba segmentów danych wynosiła zero.
+	\item Wysłaliśmy \code{SIGTERM}. Proces zakończył się poprawnie,
+	      a w katalogu pojawił się jeden zatwierdzony segment.
+	\item Po restarcie odczyt zwrócił obie próbki, a metryka odzyskiwania
+	      z WAL wskazała zero.
+\end{enumerate}
+
+Eksperyment potwierdził, że kontrolowane zatrzymanie procesu powoduje
+zrzut bufora i zapis próbek w segmencie danych.
+
+\newpage
+\section{Pozostałe testy integracyjne}
+
+Poniższe 17 testów przekazuje żądania do routera HTTP w obrębie procesu
+testowego. Weryfikują one odpowiedzi API oraz stan bazy po wykonaniu operacji.
+
+\begingroup
+\small
+\begin{longtable}{P{0.29\linewidth}P{\dimexpr 0.71\linewidth-4\tabcolsep\relax}}
+	\toprule
+	Scenariusz                    & Sprawdzany wynik                         \\ \midrule
+	\endfirsthead
+	\toprule
+	Scenariusz                    & Sprawdzany wynik                         \\ \midrule
+	\endhead
+	\midrule
+	\endfoot
+	\bottomrule
+	\endlastfoot
+
+	\multicolumn{2}{l}{\textbf{Zapis i odczyt JSON (5)}}                     \\
+	Zapis i odczyt próbek         &
+	Odczyt zwraca próbki zapisane przez HTTP z właściwymi etykietami,
+	znacznikami czasu i wartościami.                                         \\
+	Pusty szereg                  &
+	Zapis szeregu bez próbek pozostawia dotychczasowe dane dostępne
+	i zachowuje ich wartości.                                                \\
+	Błędny zakres czasu           &
+	Odczyt odrzuca źle zapisane granice czasu i zakres, którego początek
+	następuje po końcu.                                                      \\
+	Granice odczytu               &
+	Odczyt stosuje domyślne granice i zwraca próbki leżące dokładnie
+	na wskazanym początku i końcu zakresu.                                   \\
+	Duplikaty i starsze próbki    &
+	Zapis otrzymuje potwierdzenie, a baza pomija powtórzone i starsze próbki
+	zgodnie z przyjętą polityką zapisu.                                      \\ \addlinespace
+
+	\multicolumn{2}{l}{\textbf{Zapytania PromQL i katalog (6)}}              \\
+	Dane z dysku i pamięci        &
+	Zapytanie zakresowe odczytuje dane z obu źródeł, a po zrzucie i ponownym
+	otwarciu bazy zapytanie chwilowe zwraca oczekiwaną ostatnią próbkę.      \\
+	Okno wyszukiwania próbki      &
+	Zapytania chwilowe i zakresowe uwzględniają ustawiony maksymalny wiek
+	próbki.                                                                  \\
+	Katalog po restarcie          &
+	Po ponownym otwarciu bazy katalog zwraca nazwy metryk, etykiety i ich
+	wartości oraz stosuje filtry i limity.                                   \\
+	Gotowość i odpowiedzi API     &
+	Punkty końcowe stanu odpowiadają poprawnie, a zapytania zwracają wyniki
+	skalarne, puste wyniki lub odpowiednie błędy zależnie od żądania.        \\
+	Pięć agregacji czasowych      &
+	Funkcje średniej, minimum, maksimum, sumy i zliczania uwzględniają
+	właściwe granice okna dla każdego szeregu. Puste okna pomijają punkt
+	w wyniku.                                                                \\
+	Limit liczby punktów          &
+	Wynik przekraczający milion punktów powoduje odpowiedź HTTP~\code{422}.
+	Następne, mniejsze zapytanie zwraca poprawny wynik.                      \\ \addlinespace
+
+	\multicolumn{2}{l}{\textbf{Prometheus Remote Write (4)}}                 \\
+	Próbki i kolejność etykiet    &
+	Zmiana kolejności etykiet w żądaniu protobuf zachowuje tożsamość
+	szeregu, a różne zestawy etykiet dają osobne szeregi.                    \\
+	Nieznane pola i puste szeregi &
+	Serwer pomija nieznane pola protobuf i szeregi bez próbek, zachowując
+	poprawne próbki z tego samego żądania.                                   \\
+	Błędne nagłówki i dane        &
+	Błędne żądania zwracają \code{415} lub \code{400}, także gdy błąd
+	występuje po poprawnym szeregu w tej samej paczce. Odczyt potwierdza
+	brak częściowego zapisu.                                                 \\
+	Limity rozmiaru               &
+	Przekroczenie limitu przed dekompresją daje \code{413}, a po
+	dekompresji \code{400}. Kolejny poprawny zapis jest przyjmowany.         \\ \addlinespace
+
+	\multicolumn{2}{l}{\textbf{Metryki silnika (2)}}                         \\
+	Zapis, zrzut i awaria         &
+	Metryki odzwierciedlają zapis i zrzut bufora. Po wymuszonej awarii
+	zrzutu gotowość oraz zapytania chwilowe i zakresowe zwracają \code{503}. \\
+	Historia metryk               &
+	Próbki zapisywane przez moduł zbierania metryk są dostępne w zapytaniach
+	także po ponownym otwarciu bazy.                                         \\
+\end{longtable}
+\endgroup
+
+\newpage
+\section{Testy jednostkowe}
+
+\begin{tabularx}{\linewidth}{P{0.29\linewidth}rY}
+	\toprule
+	Moduł           & Testy & Sprawdzane zachowania                     \\ \midrule
+	Model danych    & 9     &
+	Tworzenie, porównywanie i iteracja zestawów etykiet, odczyt wartości
+	i nazwy metryki oraz zastępowanie wartości tej samej etykiety.      \\
+	Indeks szeregów & 24    &
+	Nadawanie identyfikatorów, porządek list indeksu i dopasowanie
+	pojedynczych oraz złożonych warunków, w tym brakujących etykiet.    \\
+	Zapytania       & 6     &
+	Składnia selektorów i okien, formaty czasu, kroki, granice okien
+	i stabilność obliczania średniej dla dużych wartości.               \\
+	Baza danych     & 8     &
+	Bufor i segmenty, odczyt po ponownym otwarciu, blokada katalogu,
+	awaria zrzutu, puste zapisy, błędne zakresy i współbieżność.        \\
+	WAL             & 10    &
+	Zapis i odtwarzanie, mapowanie identyfikatorów szeregów, uszkodzenia
+	rekordów, zamykanie i usuwanie plików oraz współbieżne dopisywanie. \\
+	\bottomrule
+\end{tabularx}
+
+\section{Pokrycie kodu testami}
+
+Pomiar wykonano na systemie Linux (x86-64) przy użyciu Rust 1.99.1
+i \code{cargo-llvm-cov} 0.9.1. Polecenie
+\texttt{cargo llvm-cov --locked --all-features --summary-only} uruchomiło
+cały zestaw. Wszystkie sześć testów procesowych zakończyło się powodzeniem
+w każdym z dziesięciu kolejnych uruchomień. W Lab 3 wskazano dekoder
+Remote Write i punkt wejścia serwera jako główne braki w pokryciu.
+
+\begin{tabularx}{\linewidth}{Yrr}
+	\toprule
+	Miara                                 & Pokrycie przed Lab 3 & Pokrycie przed Lab 4 \\ \midrule
+	Zaliczone testy                       & 68                   & 80                   \\
+	Pokrycie linii                        & 88,72\%              & 95,02\%              \\
+	Pokrycie funkcji                      & 87,24\%              & 93,72\%              \\
+	Pokrycie regionów                     & 86,49\%              & 93,11\%              \\
+	Pokrycie linii w \code{main.rs}       & 0,00\%               & 93,62\%              \\
+	Pokrycie linii w \code{api/decode.rs} & 0,00\%               & 95,07\%              \\
+	\bottomrule
+\end{tabularx}
+
+\end{document}
