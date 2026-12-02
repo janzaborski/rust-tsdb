@@ -21,3 +21,30 @@ data/
 *.profraw
 flamegraph.svg
 perf.data*
+
+# Core LaTeX auxiliary files
+*.aux
+*.lof
+*.log
+*.lot
+*.fls
+*.out
+*.toc
+*.fmt
+*.fot
+*.cb
+*.cb2
+.*.lb
+
+# Build tools (latexmk, SyncTeX)
+*.fdb_latexmk
+*.synctex
+*.synctex(busy)
+*.synctex.gz
+*.synctex.gz(busy)
+*.pdfsync
+
+# Beamer & Presentations
+*.nav
+*.snm
+*.vrb
