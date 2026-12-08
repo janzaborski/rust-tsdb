@@ -131,13 +131,13 @@ impl Db {
         snapshot[Threshold as usize] = Some(threshold as f64);
         snapshot[Occupancy as usize] = Some(buffered as f64 / threshold as f64);
         snapshot[BufferBytes as usize] = Some(buffered as f64 * size_of::<Sample>() as f64);
-        if let Some((queued, appended, written, waiters)) = self.metric_wal_progress() {
-            snapshot[WalQueue as usize] = Some(queued as f64);
-            snapshot[WalBacklog as usize] = Some(appended.saturating_sub(written) as f64);
-            snapshot[WalAppended as usize] = Some(appended as f64);
-            snapshot[WalWritten as usize] = Some(written as f64);
-            snapshot[WalWaiters as usize] = Some(waiters as f64);
-        }
+        let (queued, appended, written, waiters) = self.metric_wal_progress();
+        snapshot[WalQueue as usize] = Some(queued as f64);
+        snapshot[WalBacklog as usize] = Some(appended.saturating_sub(written) as f64);
+        snapshot[WalAppended as usize] = Some(appended as f64);
+        snapshot[WalWritten as usize] = Some(written as f64);
+        snapshot[WalWaiters as usize] = Some(waiters as f64);
+
         for metric in [
             WriteTime,
             WaitTime,

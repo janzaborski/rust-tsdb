@@ -459,6 +459,7 @@ mod tests {
     use super::*;
     use crate::{
         WriteBatch,
+        db::TestDb,
         model::{LabelSet, Sample},
     };
     fn evaluate(
@@ -499,7 +500,7 @@ mod tests {
     }
     #[test]
     fn lookback_and_grid() {
-        let db = Db::new();
+        let db = TestDb::new();
         db.write(WriteBatch {
             series: vec![(
                 LabelSet::from_pairs([("__name__", "cpu")]),
@@ -571,7 +572,7 @@ mod tests {
 
     #[test]
     fn window_functions_use_only_samples_inside_the_window() {
-        let db = Db::new();
+        let db = TestDb::new();
         db.write(WriteBatch {
             series: vec![
                 (

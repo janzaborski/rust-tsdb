@@ -10,9 +10,17 @@ use tsdb::{
     router,
 };
 
+/// The returned directory must outlive the database: keep it bound until the end of the test.
+fn temp_db() -> (Arc<Db>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Db::open(dir.path(), usize::MAX / 2).unwrap());
+    (db, dir)
+}
+
 #[tokio::test]
 async fn write_then_read_roundtrips() {
-    let app = router(Arc::new(Db::new()));
+    let (db, _dir) = temp_db();
+    let app = router(db);
 
     let write_body = json!([{
         "labels": {"__name__": "cpu_usage", "host": "abc"},
@@ -64,7 +72,8 @@ async fn write_then_read_roundtrips() {
 
 #[tokio::test]
 async fn empty_series_writes_do_not_break_reads_or_change_existing_samples() {
-    let app = router(Arc::new(Db::new()));
+    let (db, _dir) = temp_db();
+    let app = router(db);
 
     for body in [
         json!([
@@ -108,7 +117,8 @@ async fn empty_series_writes_do_not_break_reads_or_change_existing_samples() {
 
 #[tokio::test]
 async fn read_rejects_malformed_and_reversed_time_ranges() {
-    let app = router(Arc::new(Db::new()));
+    let (db, _dir) = temp_db();
+    let app = router(db);
     for query in [
         "start=oops",
         "end=bad",
@@ -142,7 +152,7 @@ async fn read_rejects_malformed_and_reversed_time_ranges() {
 
 #[tokio::test]
 async fn read_preserves_default_and_inclusive_time_bounds() {
-    let db = Arc::new(Db::new());
+    let (db, _dir) = temp_db();
     db.write(WriteBatch {
         series: vec![(
             LabelSet::from_pairs([("__name__", "cpu")]),
@@ -188,7 +198,8 @@ async fn read_preserves_default_and_inclusive_time_bounds() {
 
 #[tokio::test]
 async fn writes_discard_old_and_duplicate_samples_and_still_return_success() {
-    let app = router(Arc::new(Db::new()));
+    let (db, _dir) = temp_db();
+    let app = router(db);
     for samples in [
         json!([{"t": 200, "v": 2}, {"t": 100, "v": 1}, {"t": 200, "v": 9}, {"t": 300, "v": 3}]),
         json!([{"t": 100, "v": 9}, {"t": 300, "v": 9}]),

@@ -54,49 +54,22 @@ pub enum DbError {
     Wal(#[from] WalError),
 }
 
-struct Persistence {
-    disk: Mutex<SegmentStore>,
-    wal: Wal,
-}
-
 pub struct Db {
     index: SharedIndex,
     generation: RwLock<u64>,
+    disk: Mutex<SegmentStore>,
+    wal: Wal,
+    wal_writer: WalWriter,
     buffered_samples: AtomicUsize,
     active_samples: AtomicUsize,
     flushing_samples: AtomicUsize,
     pub(crate) metrics: Arc<EngineMetrics>,
     max_buffer_samples: usize,
     failed: AtomicBool,
-    persistence: Option<Persistence>,
-    wal: Option<WalWriter>,
     durability: Durability,
 }
 
-impl Default for Db {
-    fn default() -> Self {
-        Self {
-            index: SharedIndex::default(),
-            generation: RwLock::new(1),
-            buffered_samples: AtomicUsize::new(0),
-            active_samples: AtomicUsize::new(0),
-            flushing_samples: AtomicUsize::new(0),
-            metrics: Arc::default(),
-            max_buffer_samples: 100000,
-            failed: AtomicBool::new(false),
-            persistence: None,
-            wal: None,
-            durability: Durability::None,
-        }
-    }
-}
-
 impl Db {
-    /// Create a new in-memory database with no persistence.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Open a database with persistent storage in the given directory.
     pub fn open(path: impl AsRef<Path>, max_buffer_samples: usize) -> Result<Self, DbError> {
         let wal = WalConfig::new(path.as_ref().join("wal"));
@@ -131,12 +104,9 @@ impl Db {
         let active_samples = AtomicUsize::new(replay.buffered_samples);
         let buffered_samples = AtomicUsize::new(replay.buffered_samples);
         let replayed = wal.recovery().last_segment;
-        let writer = wal.writer();
+        let wal_writer = wal.writer();
         let index = SharedIndex::from(index);
-        let persistence = Persistence {
-            disk: Mutex::new(disk),
-            wal,
-        };
+
         let db = Self {
             index,
             generation: RwLock::new(1),
@@ -146,16 +116,17 @@ impl Db {
             metrics,
             max_buffer_samples,
             failed: AtomicBool::new(false),
-            persistence: Some(persistence),
-            wal: Some(writer),
+            disk: Mutex::new(disk),
+            wal,
+            wal_writer,
             durability,
         };
+
         if let Some(last) = replayed {
             db.flush()?;
-            if let Some(p) = &db.persistence {
-                p.wal.remove_through(last)?;
-            }
+            db.wal.remove_through(last)?;
         }
+
         Ok(db)
     }
 
@@ -192,13 +163,10 @@ impl Db {
             entries.push((series, samples));
         }
 
-        let lsn = match &self.wal {
-            Some(wal) => wal.append(
-                new_series.iter().map(|s| (s.id, &*s.labels)),
-                entries.iter().map(|(s, samples)| (s.id, &samples[..])),
-            )?,
-            None => Lsn::default(),
-        };
+        let lsn = self.wal_writer.append(
+            new_series.iter().map(|s| (s.id, &*s.labels)),
+            entries.iter().map(|(s, samples)| (s.id, &samples[..])),
+        )?;
 
         for series in &new_series {
             series.lock().mark_logged(*generation);
@@ -235,11 +203,9 @@ impl Db {
     }
 
     pub async fn wait(&self, lsn: Lsn) {
-        if let Some(wal) = &self.wal
-            && self.durability != Durability::None
-        {
+        if self.durability != Durability::None {
             let started = Instant::now();
-            wal.wait(lsn, self.durability).await;
+            self.wal_writer.wait(lsn, self.durability).await;
             self.metrics.time(Metric::WaitTime, started.elapsed());
             self.metrics.add(Metric::Waits, 1);
         }
@@ -254,10 +220,7 @@ impl Db {
     }
 
     fn flush_if_at_least(&self, min: usize) -> Result<(), DbError> {
-        let Some(p) = &self.persistence else {
-            return Ok(());
-        };
-        let mut disk = p.disk.lock().unwrap();
+        let mut disk = self.disk.lock().unwrap();
         if self.failed.load(Ordering::Relaxed) {
             return Err(DbError::StorageFailed);
         }
@@ -266,7 +229,7 @@ impl Db {
         }
 
         let started = Instant::now();
-        let result = self.flush_to_disk(p, &mut disk);
+        let result = self.flush_to_disk(&mut disk);
         self.metrics.time(Metric::FlushTime, started.elapsed());
         self.metrics.add(Metric::Flushes, 1);
         if result.is_err() {
@@ -275,10 +238,10 @@ impl Db {
         result
     }
 
-    fn flush_to_disk(&self, p: &Persistence, disk: &mut SegmentStore) -> Result<(), DbError> {
+    fn flush_to_disk(&self, disk: &mut SegmentStore) -> Result<(), DbError> {
         let ticket = {
             let mut generation = self.generation.write().unwrap();
-            let ticket = p.wal.mark_cut()?;
+            let ticket = self.wal.mark_cut()?;
             *generation += 1;
             ticket
         };
@@ -312,8 +275,8 @@ impl Db {
         }
         self.buffered_samples.fetch_sub(taken, Ordering::Relaxed);
         self.metrics.add(Metric::Flushed, taken as u64);
-        let cut = p.wal.wait_cut(ticket);
-        p.wal.remove_through(cut)?;
+        let cut = self.wal.wait_cut(ticket);
+        self.wal.remove_through(cut)?;
 
         Ok(())
     }
@@ -330,8 +293,8 @@ impl Db {
         )
     }
 
-    pub(crate) fn metric_wal_progress(&self) -> Option<(usize, u64, u64, usize)> {
-        self.wal.as_ref().map(WalWriter::metric_progress)
+    pub(crate) fn metric_wal_progress(&self) -> (usize, u64, u64, usize) {
+        self.wal_writer.metric_progress()
     }
 
     pub(crate) fn catalog(&self, label: Option<&str>) -> Vec<String> {
@@ -389,12 +352,8 @@ impl Db {
             .map(|s| (LabelSet::clone(&s.labels), s.id))
             .collect();
 
-        let disk = self.persistence.as_ref().map(|p| p.disk.lock().unwrap());
-        let mut disk_samples = match &disk {
-            Some(disk) => disk.read(&ids, &labels, range)?,
-            None => HashMap::new(),
-        };
-
+        let disk = self.disk.lock().unwrap();
+        let mut disk_samples = disk.read(&ids, &labels, range)?;
         let mut out = Vec::with_capacity(series.len());
         for series in series {
             let mut samples = disk_samples.remove(&series.id).unwrap_or_default();
@@ -427,6 +386,29 @@ impl ReplaySink for Replay<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestDb {
+    db: Db,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl TestDb {
+    pub(crate) fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), usize::MAX / 2).unwrap();
+        Self { db, _dir: dir }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestDb {
+    type Target = Db;
+    fn deref(&self) -> &Db {
+        &self.db
     }
 }
 
@@ -581,7 +563,7 @@ mod tests {
 
     #[test]
     fn empty_writes_do_not_create_series() {
-        let db = Db::new();
+        let db = TestDb::new();
         db.write(WriteBatch { series: vec![] }).unwrap();
         db.write(WriteBatch {
             series: vec![(labels("empty"), vec![])],
@@ -597,7 +579,7 @@ mod tests {
 
     #[test]
     fn empty_series_do_not_change_existing_or_mixed_batch_data() {
-        let db = Db::new();
+        let db = TestDb::new();
         let samples = vec![Sample::new(100, 1.0), Sample::new(200, 2.0)];
         db.write(WriteBatch {
             series: vec![
@@ -623,7 +605,7 @@ mod tests {
 
     #[test]
     fn query_rejects_reversed_ranges_even_without_matching_series() {
-        let db = Db::new();
+        let db = TestDb::new();
         let range = TimeRange::new(200, 100);
         assert!(matches!(
             db.query(&[], range),
@@ -693,7 +675,7 @@ mod tests {
 
     #[test]
     fn concurrent_writes_and_queries_end_in_complete_state() {
-        let db = Db::new();
+        let db = TestDb::new();
         let start = Barrier::new(3);
         let samples = vec![Sample::new(100, 1.0), Sample::new(200, 2.0)];
 

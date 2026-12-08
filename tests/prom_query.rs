@@ -97,7 +97,8 @@ async fn request_json(
 
 #[tokio::test]
 async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
-    let db = Arc::new(Db::new());
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Db::open(dir.path(), usize::MAX / 2).unwrap());
     db.write(WriteBatch {
         series: vec![(
             LabelSet::from_pairs([("__name__", "cpu")]),
@@ -224,7 +225,8 @@ async fn discovers_metrics_and_labels_from_the_catalog_after_restart() {
 
 #[tokio::test]
 async fn health_scalar_empty_and_errors() {
-    let app = router(Arc::new(Db::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let app = router(Arc::new(Db::open(dir.path(), usize::MAX / 2).unwrap()));
     for (uri, status, kind) in [
         ("/api/v1/query?query=1%2B1&time=1", 200, "scalar"),
         (
