@@ -49,6 +49,12 @@ pub struct GroupCommit {
     pub(crate) bytes: NonZeroUsize,
 }
 
+impl GroupCommit {
+    pub fn new(delay: Duration, bytes: NonZeroUsize) -> Self {
+        Self { delay, bytes }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WalConfig {
     pub(crate) dir: PathBuf,

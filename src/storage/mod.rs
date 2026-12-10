@@ -12,12 +12,6 @@ pub use series::Series;
 
 #[derive(Error, Debug)]
 pub enum StorageError {
-    #[error("Failed to append sample: {0}")]
-    AppendSample(String),
-
-    #[error("Failed to read samples: {0}")]
-    ReadSamples(String),
-
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
