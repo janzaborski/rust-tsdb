@@ -80,17 +80,21 @@ impl Threads {
 
     fn flush_loop(shared: &Shared, mut seg: ActiveSegment, cfg: &WalConfig) {
         let progress = &shared.progress;
-        let mut spare = Vec::with_capacity(cfg.buffer_capacity);
+        let group_commit = cfg.group_commit;
+        let buffer_capacity = cfg.buffer_capacity.get();
+        let flush_threshold = cfg.flush_threshold.get();
+
+        let mut spare = Vec::with_capacity(buffer_capacity);
 
         loop {
             let closing = shared.buffer.is_closed();
 
-            if !closing
-                && !cfg.commit_delay.is_zero()
+            if let Some(gc) = group_commit
+                && !closing
                 && progress.has_waiters()
-                && shared.buffer.len() < cfg.commit_bytes
+                && shared.buffer.len() < gc.bytes.get()
             {
-                thread::sleep(cfg.commit_delay);
+                thread::sleep(gc.delay);
             }
 
             match shared.buffer.take(&mut spare) {
@@ -105,7 +109,7 @@ impl Threads {
                         shared.cut.finish(closed);
                         continue;
                     }
-                    if closing || n >= cfg.flush_threshold || progress.has_waiters() {
+                    if closing || n >= flush_threshold || progress.has_waiters() {
                         continue;
                     }
                 }
@@ -148,19 +152,19 @@ fn write_batch(
     end: Lsn,
     cfg: &WalConfig,
 ) {
-    if seg.written() >= cfg.segment_max_bytes {
+    if seg.written() >= cfg.segment_max_bytes.get() {
         rotate(seg, shared, cfg);
     }
 
-    seg.write(spare, cfg.writeback)
+    seg.write(spare, cfg.use_writeback)
         .unwrap_or_else(|e| fatal("write", &e));
 
     shared.metrics.set(Metric::WalActiveBytes, seg.written());
     shared.progress.publish_written(end);
 
     spare.clear();
-    if spare.capacity() > 4 * cfg.buffer_capacity {
-        spare.shrink_to(cfg.buffer_capacity);
+    if spare.capacity() > 4 * cfg.buffer_capacity.get() {
+        spare.shrink_to(cfg.buffer_capacity.get());
     }
 }
 

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
@@ -12,6 +13,62 @@ use crate::storage::segment::SegmentStore;
 use crate::storage::wal::{Durability, Lsn, ReplaySink, Wal, WalConfig, WalError, WalWriter};
 use crate::storage::{Index, Series, SharedIndex, StorageError};
 use thiserror::Error;
+
+pub const DEFAULT_MAX_BUFFER_SAMPLES: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
+pub const DEFAULT_DURABILITY: Durability = Durability::None;
+
+#[derive(Clone, Debug)]
+pub struct DbConfig {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) wal_config: WalConfig,
+    pub(crate) max_buffer_samples: NonZeroUsize,
+    pub(crate) durability: Durability,
+}
+
+#[must_use]
+pub struct DbConfigBuilder {
+    db_config: DbConfig,
+}
+
+impl DbConfig {
+    /// The WAL defaults to `<data_dir>/wal` with default settings.
+    pub fn builder(data_dir: impl Into<PathBuf>) -> DbConfigBuilder {
+        let data_dir = data_dir.into();
+        DbConfigBuilder {
+            db_config: Self {
+                wal_config: WalConfig::new(data_dir.join("wal")),
+                data_dir,
+                max_buffer_samples: DEFAULT_MAX_BUFFER_SAMPLES,
+                durability: DEFAULT_DURABILITY,
+            },
+        }
+    }
+
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self::builder(data_dir).db_config
+    }
+}
+
+impl DbConfigBuilder {
+    pub fn wal_config(mut self, wal_config: WalConfig) -> Self {
+        self.db_config.wal_config = wal_config;
+        self
+    }
+
+    pub fn max_buffer_samples(mut self, max_buffer_samples: NonZeroUsize) -> Self {
+        self.db_config.max_buffer_samples = max_buffer_samples;
+        self
+    }
+
+    pub fn durability(mut self, durability: Durability) -> Self {
+        self.db_config.durability = durability;
+        self
+    }
+
+    pub fn build(self) -> Result<DbConfig, DbError> {
+        Ok(self.db_config)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteBatch {
@@ -44,8 +101,8 @@ pub enum DbError {
     #[error("Invalid time range: start ({start}) must not exceed end ({end})")]
     InvalidTimeRange { start: u64, end: u64 },
 
-    #[error("max_buffer_samples must be greater than zero")]
-    InvalidBufferSize,
+    #[error("invalid database config: {0}")]
+    Config(String),
 
     #[error("database stopped after a storage failure; restart required")]
     StorageFailed,
@@ -70,25 +127,16 @@ pub struct Db {
 }
 
 impl Db {
-    /// Open a database with persistent storage in the given directory.
-    pub fn open(path: impl AsRef<Path>, max_buffer_samples: usize) -> Result<Self, DbError> {
-        let wal = WalConfig::new(path.as_ref().join("wal"));
-        Self::open_with(path, max_buffer_samples, wal, Durability::None)
-    }
-
-    pub fn open_with(
-        path: impl AsRef<Path>,
-        max_buffer_samples: usize,
-        wal: WalConfig,
-        durability: Durability,
-    ) -> Result<Self, DbError> {
-        if max_buffer_samples == 0 {
-            return Err(DbError::InvalidBufferSize);
-        }
+    pub fn open(db_config: DbConfig) -> Result<Self, DbError> {
+        let DbConfig {
+            data_dir,
+            wal_config,
+            max_buffer_samples,
+            durability,
+        } = db_config;
         let metrics = Arc::new(EngineMetrics::default());
         let mut index = Index::new();
-        let (disk, latest) =
-            SegmentStore::open_with_metrics(path.as_ref(), &mut index, Arc::clone(&metrics))?;
+        let (disk, latest) = SegmentStore::open(&data_dir, &mut index, Arc::clone(&metrics))?;
         for (id, timestamp) in latest {
             if let Some(series) = index.get(id) {
                 series.lock().restore_newest(timestamp);
@@ -99,7 +147,7 @@ impl Db {
             index: &mut index,
             buffered_samples: 0,
         };
-        let wal = Wal::open_with_metrics(wal, &mut replay, Arc::clone(&metrics))?;
+        let wal = Wal::open(wal_config, &mut replay, Arc::clone(&metrics))?;
         metrics.set(Metric::ReplaySamples, replay.buffered_samples as u64);
         let active_samples = AtomicUsize::new(replay.buffered_samples);
         let buffered_samples = AtomicUsize::new(replay.buffered_samples);
@@ -114,7 +162,7 @@ impl Db {
             active_samples,
             flushing_samples: AtomicUsize::new(0),
             metrics,
-            max_buffer_samples,
+            max_buffer_samples: max_buffer_samples.get(),
             failed: AtomicBool::new(false),
             disk: Mutex::new(disk),
             wal,
@@ -392,14 +440,18 @@ impl ReplaySink for Replay<'_> {
 #[cfg(test)]
 pub(crate) struct TestDb {
     db: Db,
-    _dir: tempfile::TempDir,
+    _dir: tempfile::TempDir, // declared after `db`: dropped after it
 }
 
 #[cfg(test)]
 impl TestDb {
     pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(dir.path(), usize::MAX / 2).unwrap();
+        let db_config = DbConfig::builder(dir.path())
+            .max_buffer_samples(NonZeroUsize::new(usize::MAX / 2).unwrap()) // never flushes
+            .build()
+            .unwrap();
+        let db = Db::open(db_config).unwrap();
         Self { db, _dir: dir }
     }
 }
@@ -415,12 +467,19 @@ impl std::ops::Deref for TestDb {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Barrier;
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    fn db_config(path: &Path, max_buffer_samples: usize) -> DbConfig {
+        DbConfig::builder(path)
+            .max_buffer_samples(NonZeroUsize::new(max_buffer_samples).unwrap())
+            .build()
+            .unwrap()
+    }
 
     fn labels(host: &str) -> LabelSet {
         LabelSet::from_pairs([("host", host)])
@@ -450,7 +509,7 @@ mod tests {
     #[test]
     fn flushed_segments_survive_restart_and_queries_merge_with_buffer() {
         let dir = TestDir::new();
-        let db = Db::open(&dir.0, 3).unwrap();
+        let db = Db::open(db_config(&dir.0, 3)).unwrap();
         db.write(WriteBatch {
             series: vec![
                 (
@@ -487,7 +546,7 @@ mod tests {
         );
         drop(db); // Simulate a crash: the unflushed sample is lost.
 
-        let db = Db::open(&dir.0, 3).unwrap();
+        let db = Db::open(db_config(&dir.0, 3)).unwrap();
         db.write(WriteBatch {
             series: vec![(
                 labels("a"),
@@ -498,7 +557,7 @@ mod tests {
         db.flush().unwrap();
         drop(db);
 
-        let db = Db::open(&dir.0, 3).unwrap();
+        let db = Db::open(db_config(&dir.0, 3)).unwrap();
         assert_eq!(
             db.query(&[], TimeRange::new(0, u64::MAX)).unwrap()[0].samples,
             vec![
@@ -512,7 +571,7 @@ mod tests {
     #[test]
     fn completed_segments_are_checked_and_temporary_files_ignored() {
         let dir = TestDir::new();
-        let db = Db::open(&dir.0, 1).unwrap();
+        let db = Db::open(db_config(&dir.0, 1)).unwrap();
         db.write(WriteBatch {
             series: vec![(labels("a"), vec![Sample::new(1, 1.0)])],
         })
@@ -523,7 +582,7 @@ mod tests {
             b"unfinished",
         )
         .unwrap();
-        let db = Db::open(&dir.0, 1).unwrap();
+        let db = Db::open(db_config(&dir.0, 1)).unwrap();
         assert_eq!(db.query(&[], TimeRange::new(0, 1)).unwrap().len(), 1);
         drop(db);
 
@@ -532,7 +591,7 @@ mod tests {
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(segment, bytes).unwrap();
         assert!(matches!(
-            Db::open(&dir.0, 1),
+            Db::open(db_config(&dir.0, 1)),
             Err(DbError::Storage(StorageError::CorruptSegment(_)))
         ));
     }
@@ -540,12 +599,8 @@ mod tests {
     #[test]
     fn directory_is_exclusive_and_failed_flush_stops_database() {
         let dir = TestDir::new();
-        assert!(matches!(
-            Db::open(&dir.0, 0),
-            Err(DbError::InvalidBufferSize)
-        ));
-        let db = Db::open(&dir.0, 1).unwrap();
-        assert!(Db::open(&dir.0, 1).is_err());
+        let db = Db::open(db_config(&dir.0, 1)).unwrap();
+        assert!(Db::open(db_config(&dir.0, 1)).is_err());
 
         fs::create_dir(dir.0.join("segment-00000000000000000000.tmp")).unwrap();
         assert!(
@@ -635,7 +690,7 @@ mod tests {
     #[test]
     fn concurrent_flushes_keep_sample_accounting_balanced() {
         let dir = TestDir::new();
-        let db = Db::open(&dir.0, 16).unwrap();
+        let db = Db::open(db_config(&dir.0, 16)).unwrap();
         let start = Barrier::new(3);
 
         thread::scope(|scope| {

@@ -21,13 +21,50 @@ use serde_json::{Value, json};
 
 pub const DEFAULT_QUERY_LOOKBACK_MS: u64 = 300_000;
 
-pub fn router(db: Arc<Db>) -> Router {
-    router_with_query_lookback(db, DEFAULT_QUERY_LOOKBACK_MS)
+#[derive(Clone, Debug)]
+pub struct ApiConfig {
+    pub(crate) query_lookback_ms: u64,
 }
 
-/// Builds the router with a plain metric selector lookback in milliseconds.
-/// Zero requires a sample at the evaluation timestamp.
-pub fn router_with_query_lookback(db: Arc<Db>, lookback_ms: u64) -> Router {
+#[must_use]
+pub struct ApiConfigBuilder {
+    api_config: ApiConfig,
+}
+
+impl ApiConfig {
+    pub fn builder() -> ApiConfigBuilder {
+        ApiConfigBuilder {
+            api_config: Self {
+                query_lookback_ms: DEFAULT_QUERY_LOOKBACK_MS,
+            },
+        }
+    }
+
+    pub fn new() -> Self {
+        Self::builder().api_config
+    }
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApiConfigBuilder {
+    /// Maximum age of a sample for plain metric selectors, in milliseconds of sample time.
+    /// Zero requires a sample at the evaluation timestamp.
+    pub fn query_lookback_ms(mut self, query_lookback_ms: u64) -> Self {
+        self.api_config.query_lookback_ms = query_lookback_ms;
+        self
+    }
+
+    pub fn build(self) -> ApiConfig {
+        self.api_config
+    }
+}
+
+pub fn router(db: Arc<Db>, api_config: ApiConfig) -> Router {
     Router::new()
         .route(
             "/api/v1/query",
@@ -50,7 +87,7 @@ pub fn router_with_query_lookback(db: Arc<Db>, lookback_ms: u64) -> Router {
         .route("/api/v1/write", post(remote_write))
         .route("/debug/write_json", post(write_json))
         .route("/debug/read", get(read))
-        .layer(Extension(prom::QueryLookback(lookback_ms)))
+        .layer(Extension(prom::QueryLookback(api_config.query_lookback_ms)))
         .layer(DefaultBodyLimit::max(decode::MAX_COMPRESSED))
         .with_state(db)
 }

@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
@@ -5,22 +6,25 @@ use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use tsdb::{
-    Db, WriteBatch,
+    ApiConfig, Db, DbConfig, WriteBatch,
     model::{LabelSet, Sample},
     router,
 };
 
-/// The returned directory must outlive the database: keep it bound until the end of the test.
 fn temp_db() -> (Arc<Db>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(Db::open(dir.path(), usize::MAX / 2).unwrap());
+    let db_config = DbConfig::builder(dir.path())
+        .max_buffer_samples(NonZeroUsize::new(usize::MAX / 2).unwrap())
+        .build()
+        .unwrap();
+    let db = Arc::new(Db::open(db_config).unwrap());
     (db, dir)
 }
 
 #[tokio::test]
 async fn write_then_read_roundtrips() {
     let (db, _dir) = temp_db();
-    let app = router(db);
+    let app = router(db, ApiConfig::new());
 
     let write_body = json!([{
         "labels": {"__name__": "cpu_usage", "host": "abc"},
@@ -73,7 +77,7 @@ async fn write_then_read_roundtrips() {
 #[tokio::test]
 async fn empty_series_writes_do_not_break_reads_or_change_existing_samples() {
     let (db, _dir) = temp_db();
-    let app = router(db);
+    let app = router(db, ApiConfig::new());
 
     for body in [
         json!([
@@ -118,7 +122,7 @@ async fn empty_series_writes_do_not_break_reads_or_change_existing_samples() {
 #[tokio::test]
 async fn read_rejects_malformed_and_reversed_time_ranges() {
     let (db, _dir) = temp_db();
-    let app = router(db);
+    let app = router(db, ApiConfig::new());
     for query in [
         "start=oops",
         "end=bad",
@@ -164,7 +168,7 @@ async fn read_preserves_default_and_inclusive_time_bounds() {
         )],
     })
     .unwrap();
-    let app = router(db);
+    let app = router(db, ApiConfig::new());
 
     for (uri, expected_count) in [
         ("/debug/read", 3),
@@ -199,7 +203,7 @@ async fn read_preserves_default_and_inclusive_time_bounds() {
 #[tokio::test]
 async fn writes_discard_old_and_duplicate_samples_and_still_return_success() {
     let (db, _dir) = temp_db();
-    let app = router(db);
+    let app = router(db, ApiConfig::new());
     for samples in [
         json!([{"t": 200, "v": 2}, {"t": 100, "v": 1}, {"t": 200, "v": 9}, {"t": 300, "v": 3}]),
         json!([{"t": 100, "v": 9}, {"t": 300, "v": 9}]),

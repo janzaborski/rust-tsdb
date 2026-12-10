@@ -8,6 +8,8 @@ use crate::{
     model::{LabelSet, Sample},
 };
 
+pub const DEFAULT_ENGINE_METRICS_INTERVAL: Duration = Duration::from_secs(10);
+
 macro_rules! metrics {
     ($($variant:ident, $name:literal, $kind:literal, $help:literal;)*) => {
         #[derive(Clone, Copy)]

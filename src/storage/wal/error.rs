@@ -47,4 +47,7 @@ pub enum WalError {
 
     #[error("WAL is closed")]
     Closed,
+
+    #[error("invalid WAL config: {0}")]
+    Config(String),
 }

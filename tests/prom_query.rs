@@ -3,18 +3,27 @@ use axum::{
     http::{Request, StatusCode},
 };
 use serde_json::{Value, json};
+use std::num::NonZeroUsize;
+use std::path::Path;
 use std::sync::Arc;
 use tower::ServiceExt;
 use tsdb::{
-    Db, WriteBatch,
+    ApiConfig, Db, DbConfig, WriteBatch,
     model::{LabelSet, Sample},
-    router, router_with_query_lookback,
+    router,
 };
+
+fn db_config(path: &Path, max_buffer_samples: usize) -> DbConfig {
+    DbConfig::builder(path)
+        .max_buffer_samples(NonZeroUsize::new(max_buffer_samples).unwrap())
+        .build()
+        .unwrap()
+}
 
 #[tokio::test]
 async fn queries_merge_disk_and_memory_and_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(Db::open(dir.path(), 2).unwrap());
+    let db = Arc::new(Db::open(db_config(dir.path(), 2)).unwrap());
     let labels = LabelSet::from_pairs([("__name__", "temperature_celsius"), ("host", "a")]);
     for (t, v) in [(1000, 1.0), (2000, 2.0), (3000, 3.0)] {
         db.write(WriteBatch {
@@ -22,7 +31,7 @@ async fn queries_merge_disk_and_memory_and_survive_restart() {
         })
         .unwrap();
     }
-    let app = router(db.clone());
+    let app = router(db.clone(), ApiConfig::new());
     let response = app
         .clone()
         .oneshot(
@@ -56,7 +65,10 @@ async fn queries_merge_disk_and_memory_and_survive_restart() {
     db.flush().unwrap();
     drop(app);
     drop(db);
-    let app = router(Arc::new(Db::open(dir.path(), 2).unwrap()));
+    let app = router(
+        Arc::new(Db::open(db_config(dir.path(), 2)).unwrap()),
+        ApiConfig::new(),
+    );
     let response = app
         .oneshot(
             Request::get("/api/v1/query?query=temperature_celsius&time=3")
@@ -98,7 +110,7 @@ async fn request_json(
 #[tokio::test]
 async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(Db::open(dir.path(), usize::MAX / 2).unwrap());
+    let db = Arc::new(Db::open(db_config(dir.path(), usize::MAX / 2)).unwrap());
     db.write(WriteBatch {
         series: vec![(
             LabelSet::from_pairs([("__name__", "cpu")]),
@@ -107,7 +119,10 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
     })
     .unwrap();
 
-    let short = router_with_query_lookback(db.clone(), 500);
+    let short = router(
+        db.clone(),
+        ApiConfig::builder().query_lookback_ms(500).build(),
+    );
     for (uri, form, expected) in [
         (
             "/api/v1/query?query=cpu&time=1.5",
@@ -131,7 +146,10 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
         assert_eq!(body["data"]["result"], expected, "{uri}");
     }
 
-    let exact = router_with_query_lookback(db.clone(), 0);
+    let exact = router(
+        db.clone(),
+        ApiConfig::builder().query_lookback_ms(0).build(),
+    );
     let (_, body) = request_json(
         &exact,
         "/api/v1/query_range?query=cpu&start=1&end=2&step=1s",
@@ -140,7 +158,7 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
     .await;
     assert_eq!(body["data"]["result"][0]["values"], json!([[1.0, "4"]]));
 
-    let default = router(db);
+    let default = router(db, ApiConfig::new());
     let (_, body) = request_json(&default, "/api/v1/query?query=cpu&time=301", None).await;
     assert_eq!(body["data"]["result"][0]["value"], json!([301.0, "4"]));
 }
@@ -148,8 +166,8 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
 #[tokio::test]
 async fn discovers_metrics_and_labels_from_the_catalog_after_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(Db::open(dir.path(), 100).unwrap());
-    let app = router(db.clone());
+    let db = Arc::new(Db::open(db_config(dir.path(), 100)).unwrap());
+    let app = router(db.clone(), ApiConfig::new());
     let metrics = "/api/v1/label/__name__/values";
     let (status, body) = request_json(&app, metrics, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -175,7 +193,10 @@ async fn discovers_metrics_and_labels_from_the_catalog_after_restart() {
     db.flush().unwrap();
     drop(app);
     drop(db);
-    let app = router(Arc::new(Db::open(dir.path(), 100).unwrap()));
+    let app = router(
+        Arc::new(Db::open(db_config(dir.path(), 100)).unwrap()),
+        ApiConfig::new(),
+    );
     for (uri, form, expected) in [
         (metrics, None, json!(["cpu", "memory"])),
         (
@@ -226,7 +247,10 @@ async fn discovers_metrics_and_labels_from_the_catalog_after_restart() {
 #[tokio::test]
 async fn health_scalar_empty_and_errors() {
     let dir = tempfile::tempdir().unwrap();
-    let app = router(Arc::new(Db::open(dir.path(), usize::MAX / 2).unwrap()));
+    let app = router(
+        Arc::new(Db::open(db_config(dir.path(), usize::MAX / 2)).unwrap()),
+        ApiConfig::new(),
+    );
     for (uri, status, kind) in [
         ("/api/v1/query?query=1%2B1&time=1", 200, "scalar"),
         (

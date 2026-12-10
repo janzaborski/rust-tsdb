@@ -4,8 +4,11 @@ mod metrics;
 pub mod model;
 pub mod storage;
 
-pub use api::{DEFAULT_QUERY_LOOKBACK_MS, router, router_with_query_lookback};
-pub use db::{Db, DbError, SeriesResult, WriteBatch};
-pub use metrics::run_engine_metrics;
+pub use api::{ApiConfig, ApiConfigBuilder, DEFAULT_QUERY_LOOKBACK_MS, router};
+pub use db::{
+    DEFAULT_DURABILITY, DEFAULT_MAX_BUFFER_SAMPLES, Db, DbConfig, DbConfigBuilder, DbError,
+    SeriesResult, WriteBatch,
+};
+pub use metrics::{DEFAULT_ENGINE_METRICS_INTERVAL, run_engine_metrics};
 
 mod query;

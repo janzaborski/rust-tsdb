@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -6,7 +8,14 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use serde_json::Value;
 use tower::ServiceExt;
-use tsdb::{Db, router, run_engine_metrics};
+use tsdb::{ApiConfig, Db, DbConfig, router, run_engine_metrics};
+
+fn db_config(path: &Path, max_buffer_samples: usize) -> DbConfig {
+    DbConfig::builder(path)
+        .max_buffer_samples(NonZeroUsize::new(max_buffer_samples).unwrap())
+        .build()
+        .unwrap()
+}
 
 async fn get(app: &Router, path: &str) -> (StatusCode, String) {
     let response = app
@@ -49,8 +58,8 @@ async fn submit(app: &Router, name: &str, timestamps: &[u64]) -> StatusCode {
 #[tokio::test]
 async fn scrape_observes_ordinary_writes_and_failed_readiness_without_sampling() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(Db::open(dir.path(), 2).unwrap());
-    let app = router(Arc::clone(&db));
+    let db = Arc::new(Db::open(db_config(dir.path(), 2)).unwrap());
+    let app = router(Arc::clone(&db), ApiConfig::new());
     // The reserved prefix is a convention. Ingestion treats all names alike.
     assert_eq!(
         submit(&app, "tsdb_engine_example", &[10, 10, 9]).await,
@@ -101,8 +110,8 @@ async fn scrape_observes_ordinary_writes_and_failed_readiness_without_sampling()
 #[tokio::test]
 async fn sampler_writes_queryable_history_that_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(Db::open(dir.path(), 1000).unwrap());
-    let app = router(Arc::clone(&db));
+    let db = Arc::new(Db::open(db_config(dir.path(), 1000)).unwrap());
+    let app = router(Arc::clone(&db), ApiConfig::new());
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let sampler = tokio::spawn(run_engine_metrics(
         Arc::clone(&db),
@@ -131,7 +140,10 @@ async fn sampler_writes_queryable_history_that_survives_reopen() {
     drop(app);
     drop(db);
 
-    let app = router(Arc::new(Db::open(dir.path(), 1000).unwrap()));
+    let app = router(
+        Arc::new(Db::open(db_config(dir.path(), 1000)).unwrap()),
+        ApiConfig::new(),
+    );
     let (status, catalog) = get(&app, "/api/v1/label/__name__/values").await;
     assert_eq!(status, StatusCode::OK);
     assert!(catalog.contains("tsdb_engine_samples_accepted_per_second"));

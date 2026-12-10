@@ -40,7 +40,7 @@ impl ReplaySink for Sink {
 
 fn open(dir: &std::path::Path) -> (Wal, Sink) {
     let mut sink = Sink::default();
-    let wal = Wal::open(WalConfig::new(dir), &mut sink).unwrap();
+    let wal = Wal::open(WalConfig::new(dir), &mut sink, Arc::default()).unwrap();
     (wal, sink)
 }
 
@@ -127,7 +127,12 @@ fn corruption_before_the_last_segment_is_an_error() {
     f.seek(SeekFrom::Start(20)).unwrap();
     f.write_all(&[0xFF]).unwrap();
 
-    let err = Wal::open(WalConfig::new(dir.path()), &mut Sink::default()).err();
+    let err = Wal::open(
+        WalConfig::new(dir.path()),
+        &mut Sink::default(),
+        Arc::default(),
+    )
+    .err();
     assert!(matches!(err, Some(WalError::Corrupt { .. })));
 }
 
@@ -196,7 +201,7 @@ fn close_writes_everything_and_rejects_later_appends() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = WalConfig::new(dir.path());
     cfg.flush_interval = std::time::Duration::from_secs(3600); // only close can flush
-    let wal = Wal::open(cfg, &mut Sink::default()).unwrap();
+    let wal = Wal::open(cfg, &mut Sink::default(), Arc::default()).unwrap();
     let w = wal.writer();
     w.append([(SeriesId(1), &labels("a"))], [(SeriesId(1), &[s(1)][..])])
         .unwrap();
@@ -226,7 +231,7 @@ async fn written_wait_does_not_depend_on_the_flush_timer() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = WalConfig::new(dir.path());
     cfg.flush_interval = std::time::Duration::from_secs(3600);
-    let wal = Wal::open(cfg, &mut Sink::default()).unwrap();
+    let wal = Wal::open(cfg, &mut Sink::default(), Arc::default()).unwrap();
     let w = wal.writer();
 
     let lsn = w.append_samples([(SeriesId(1), &[s(1)][..])]).unwrap();
@@ -248,9 +253,9 @@ fn concurrent_appends_replay_completely() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = WalConfig::new(dir.path());
-    cfg.segment_max_bytes = 64 << 10;
-    cfg.flush_threshold = 8 << 10;
-    let wal = Wal::open(cfg, &mut Sink::default()).unwrap();
+    cfg.segment_max_bytes = NonZeroU64::new(64 << 10).unwrap();
+    cfg.flush_threshold = NonZeroUsize::new(8 << 10).unwrap();
+    let wal = Wal::open(cfg, &mut Sink::default(), Arc::default()).unwrap();
     let next = AtomicU64::new(1);
     let published: Vec<AtomicU64> = (0..32).map(|_| AtomicU64::new(0)).collect();
     let logged = AtomicU64::new(0);

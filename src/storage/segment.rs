@@ -37,14 +37,7 @@ pub struct SegmentStore {
 }
 
 impl SegmentStore {
-    pub fn open(
-        dir: &Path,
-        index: &mut Index,
-    ) -> Result<(Self, HashMap<SeriesId, u64>), StorageError> {
-        Self::open_with_metrics(dir, index, Arc::default())
-    }
-
-    pub(crate) fn open_with_metrics(
+    pub(crate) fn open(
         dir: &Path,
         index: &mut Index,
         metrics: Arc<EngineMetrics>,
