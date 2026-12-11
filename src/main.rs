@@ -178,7 +178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = router(Arc::clone(&db), args.api_config());
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
-    tracing::info!("listening on {}", args.listen);
+    tracing::info!("listening on {}", listener.local_addr()?);
     let (stop_metrics, shutdown_metrics) = tokio::sync::oneshot::channel();
     let sampler = tokio::spawn(run_engine_metrics(
         Arc::clone(&db),

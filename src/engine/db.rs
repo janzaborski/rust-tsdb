@@ -496,9 +496,22 @@ mod tests {
                 },
             ]
         );
-        drop(db); // Simulate a crash: the unflushed sample is lost.
+        drop(db); // Closing the WAL writes queued records before reopening.
 
         let db = Db::open(db_config(&dir.0, 3)).unwrap();
+        assert_eq!(
+            db.query(&[], TimeRange::new(300, 300)).unwrap(),
+            vec![
+                SeriesResult {
+                    labels: labels("a"),
+                    samples: vec![Sample::new(300, 4.0)],
+                },
+                SeriesResult {
+                    labels: labels("b"),
+                    samples: vec![],
+                },
+            ]
+        );
         db.write(WriteBatch {
             series: vec![(
                 labels("a"),

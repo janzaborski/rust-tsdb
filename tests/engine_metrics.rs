@@ -100,6 +100,20 @@ async fn scrape_observes_ordinary_writes_and_failed_readiness_without_sampling()
         get(&app, "/readyz").await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    for path in [
+        "/api/v1/query?query=workload&time=0.010",
+        "/api/v1/query_range?query=workload&start=0.010&end=0.012&step=1ms",
+    ] {
+        let (status, body) = get(&app, path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["status"], "error", "{path}");
+        assert_eq!(body["errorType"], "unavailable", "{path}");
+        assert!(
+            body["error"].as_str().unwrap().contains("failed"),
+            "{path}: {body}"
+        );
+    }
     let (status, after) = get(&app, "/metrics").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(metric(&after, "ready"), 0.0);
