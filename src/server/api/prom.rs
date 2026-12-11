@@ -1,8 +1,10 @@
+use super::ApiConfig;
+use super::status::query_error_status;
 use crate::{
     Db, QueryError,
     query::{self, EvaluateError},
-    server::api::{ApiConfig, query_error_status},
 };
+
 use axum::{
     Json,
     extract::{

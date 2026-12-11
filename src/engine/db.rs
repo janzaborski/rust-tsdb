@@ -1,76 +1,16 @@
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroUsize;
-use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
-use crate::engine::metrics::{EngineMetrics, Metric};
-
 use crate::engine::disk::segment::SegmentStore;
-use crate::engine::disk::wal::{
-    AppendError, Durability, Lsn, ReplaySink, Wal, WalConfig, WalError, WalWriter,
+use crate::engine::disk::wal::{AppendError, Durability, Lsn, ReplaySink, Wal, WalWriter};
+use crate::engine::metrics::{EngineMetrics, Metric};
+use crate::engine::state::DbStateCell;
+use crate::engine::{
+    DbConfig, DbError, DbState, Index, QueryError, Series, SharedIndex, WriteError,
 };
-use crate::engine::{Index, Series, SharedIndex, StorageError};
 use crate::model::{LabelSet, Matcher, Sample, SeriesId, TimeRange};
-use thiserror::Error;
-
-pub const DEFAULT_MAX_BUFFER_SAMPLES: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
-pub const DEFAULT_DURABILITY: Durability = Durability::None;
-
-#[derive(Clone, Debug)]
-pub struct DbConfig {
-    pub(crate) data_dir: PathBuf,
-    pub(crate) wal_config: WalConfig,
-    pub(crate) max_buffer_samples: NonZeroUsize,
-    pub(crate) durability: Durability,
-}
-
-#[must_use]
-pub struct DbConfigBuilder {
-    db_config: DbConfig,
-}
-
-impl DbConfig {
-    /// The WAL defaults to `<data_dir>/wal` with default settings.
-    pub fn builder(data_dir: impl Into<PathBuf>) -> DbConfigBuilder {
-        let data_dir = data_dir.into();
-        DbConfigBuilder {
-            db_config: Self {
-                wal_config: WalConfig::new(data_dir.join("wal")),
-                data_dir,
-                max_buffer_samples: DEFAULT_MAX_BUFFER_SAMPLES,
-                durability: DEFAULT_DURABILITY,
-            },
-        }
-    }
-
-    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
-        Self::builder(data_dir).db_config
-    }
-}
-
-impl DbConfigBuilder {
-    pub fn wal_config(mut self, wal_config: WalConfig) -> Self {
-        self.db_config.wal_config = wal_config;
-        self
-    }
-
-    pub fn max_buffer_samples(mut self, max_buffer_samples: NonZeroUsize) -> Self {
-        self.db_config.max_buffer_samples = max_buffer_samples;
-        self
-    }
-
-    pub fn durability(mut self, durability: Durability) -> Self {
-        self.db_config.durability = durability;
-        self
-    }
-
-    pub fn build(self) -> Result<DbConfig, DbError> {
-        Ok(self.db_config)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteBatch {
@@ -90,96 +30,6 @@ impl WriteBatch {
 pub struct SeriesResult {
     pub labels: LabelSet,
     pub samples: Vec<Sample>,
-}
-
-/// Errors from opening, flushing and shutting down the database.
-#[derive(Error, Debug)]
-pub enum DbError {
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-
-    #[error(transparent)]
-    Wal(#[from] WalError),
-
-    #[error("invalid database config: {0}")]
-    Config(String),
-
-    #[error("database state: {0}")]
-    Unavailable(DbState),
-}
-
-/// Errors from `Db::write`.
-#[derive(Error, Debug)]
-pub enum WriteError {
-    #[error("database state: {0}")]
-    Unavailable(DbState),
-
-    #[error("write too large: {0} bytes")]
-    TooLarge(usize),
-}
-
-/// Errors from `Db::query`.
-#[derive(Error, Debug)]
-pub enum QueryError {
-    #[error("invalid time range: start ({start}) must not exceed end ({end})")]
-    InvalidTimeRange { start: u64, end: u64 },
-
-    #[error("database state: {0}")]
-    Unavailable(DbState),
-
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-}
-
-/// Lifecycle of a `Db`. It starts `Running`.
-/// A failed segment write moves it to `Failed` and `shutdown` to `Stopped`.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DbState {
-    Running = 0,
-    Failed = 1,
-    Stopped = 2,
-}
-
-impl DbState {
-    fn from_u8(value: u8) -> Self {
-        match value {
-            0 => DbState::Running,
-            1 => DbState::Failed,
-            2 => DbState::Stopped,
-            _ => unreachable!("only DbState values are stored"),
-        }
-    }
-
-    fn is_running(self) -> bool {
-        self == DbState::Running
-    }
-}
-
-impl std::fmt::Display for DbState {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            DbState::Running => "running",
-            DbState::Failed => "failed",
-            DbState::Stopped => "stopped",
-        })
-    }
-}
-
-struct DbStateCell(AtomicU8);
-
-impl DbStateCell {
-    fn new(db_state: DbState) -> Self {
-        Self(AtomicU8::new(db_state as u8))
-    }
-
-    fn load(&self) -> DbState {
-        DbState::from_u8(self.0.load(Ordering::Acquire))
-    }
-
-    fn store(&self, db_state: DbState) {
-        self.0.store(db_state as u8, Ordering::Release);
-    }
 }
 
 pub struct Db {
@@ -549,7 +399,7 @@ impl TestDb {
     pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db_config = DbConfig::builder(dir.path())
-            .max_buffer_samples(NonZeroUsize::new(usize::MAX / 2).unwrap())
+            .max_buffer_samples(std::num::NonZeroUsize::new(usize::MAX / 2).unwrap())
             .build()
             .unwrap();
         let db = Db::open(db_config).unwrap();
@@ -574,10 +424,11 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+    use crate::engine::StorageError;
 
     fn db_config(path: &Path, max_buffer_samples: usize) -> DbConfig {
         DbConfig::builder(path)
-            .max_buffer_samples(NonZeroUsize::new(max_buffer_samples).unwrap())
+            .max_buffer_samples(std::num::NonZeroUsize::new(max_buffer_samples).unwrap())
             .build()
             .unwrap()
     }

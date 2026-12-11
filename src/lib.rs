@@ -3,12 +3,12 @@ pub mod model;
 mod query;
 mod server;
 
-pub use engine::db::{
+pub use engine::{
     DEFAULT_DURABILITY, DEFAULT_MAX_BUFFER_SAMPLES, Db, DbConfig, DbConfigBuilder, DbError,
     DbState, QueryError, SeriesResult, WriteBatch, WriteError,
 };
-pub use engine::metrics::{DEFAULT_ENGINE_METRICS_INTERVAL, run_engine_metrics};
 pub use server::api::{
     ApiConfig, ApiConfigBuilder, DEFAULT_MAX_DECOMPRESSED_BODY_BYTES,
     DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS, router,
 };
+pub use server::engine_metrics::{DEFAULT_ENGINE_METRICS_INTERVAL, run_engine_metrics};

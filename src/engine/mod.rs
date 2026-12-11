@@ -1,23 +1,16 @@
 //! The storage engine: in-memory series, the write-ahead log and data segments.
 
-use thiserror::Error;
-
+mod config;
 pub(crate) mod db;
 pub mod disk;
+mod error;
 pub mod memory;
 pub(crate) mod metrics;
+mod state;
 
+pub use config::{DEFAULT_DURABILITY, DEFAULT_MAX_BUFFER_SAMPLES, DbConfig, DbConfigBuilder};
+pub use db::{Db, SeriesResult, WriteBatch};
+pub use error::{DbError, QueryError, StorageError, WriteError};
 pub use memory::index::{Index, SharedIndex};
 pub use memory::series::Series;
-
-#[derive(Error, Debug)]
-pub enum StorageError {
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-
-    #[error("Corrupt segment: {0}")]
-    CorruptSegment(String),
-
-    #[error(transparent)]
-    Serialization(#[from] serde_json::Error),
-}
+pub use state::DbState;
