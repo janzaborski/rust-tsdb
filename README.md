@@ -8,6 +8,46 @@ Example usage:
 cargo run -- --data-dir ./data --max-buffer-samples 10000
 ```
 
+## Configuration
+
+All settings are command-line flags. Run `cargo run -- --help` for the full list
+with descriptions and defaults. Durations accept values such as `250ms`, `10s`
+or `5m`; sizes are given in bytes. Settings that must be positive reject `0`.
+
+The most commonly changed flags:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--listen` | `127.0.0.1:9090` | Address and port to serve HTTP on |
+| `--data-dir` | `./data` | Directory for data segments |
+| `--wal-dir` | `<data-dir>/wal` | Directory for the write-ahead log |
+| `--max-buffer-samples` | `100000` | In-memory samples that trigger a flush to a data segment |
+| `--durability` | `none` | What a write waits for before it is acknowledged: `none` or `written` |
+| `--query-lookback` | `5m` | Maximum age of a sample for plain metric selectors |
+| `--engine-metrics-interval` | `10s` | Interval between stored engine snapshots; `0` disables them |
+
+With `--durability none`, a write is acknowledged once its record is in the
+write-ahead log's memory buffer, so a process crash can lose the most recent
+acknowledged writes. With `written`, it is acknowledged once the record has been
+written to the log file, which survives a process crash; the file is synced to
+disk every `--wal-sync-interval`, so a power loss can still lose the writes since
+the last sync. The write-ahead log settings (segment size, flush and
+sync intervals, buffer sizes, group commit) are listed under **WAL** in the
+help output.
+
+## Shutdown and failures
+
+On Ctrl-C or `SIGTERM` the server stops accepting connections, finishes
+in-flight requests, and flushes all buffered samples to a data segment before
+it exits.
+
+If writing a data segment fails, the database stops serving: writes, queries
+and `/readyz` return `503 Service Unavailable` until the process is restarted.
+The samples that were buffered are not lost: the write-ahead log keeps them,
+and the restart replays it. If writing or syncing the write-ahead log itself
+fails, the process aborts immediately, and the restart recovers from what
+reached the disk.
+
 ## Demo: Grafana + TSDB
 
 Requires Docker Engine and Docker Compose v2. Start from the repository root:
@@ -16,8 +56,8 @@ Requires Docker Engine and Docker Compose v2. Start from the repository root:
 docker compose up --build
 ```
 
-Open http://localhost:3000, log in with `admin` / `demo-admin`, and open
-**Dashboards → TSDB PC Telemetry**. API: http://localhost:8080. Both ports bind
+Open <http://localhost:3000>, log in with `admin` / `demo-admin`, and open
+**Dashboards → TSDB PC Telemetry**. API: <http://localhost:8080>. Both ports bind
 only to loopback. Named volumes preserve data. Start the Windows collector below;
 the dashboard starts empty and builds real history as measurements arrive.
 
@@ -48,7 +88,7 @@ Windows if writes fail. The collector retries on the next interval.
 
 The collector reads Windows CIM performance counters: total CPU busy percentage,
 physical RAM usage, fixed-disk space, disk read/write bytes/s, and network
-receive/send bytes/s per interface. 
+receive/send bytes/s per interface.
 
 ## TSDB engine metrics
 
@@ -58,16 +98,17 @@ populating as soon as TSDB starts, and rate charts appear after the second
 snapshot. In **Explore → TSDB**, search for metric names beginning with
 `tsdb_engine_`. Leave this prefix for engine metrics when naming client series.
 
-TSDB records a snapshot every 10 seconds using its ordinary ingestion path.
+TSDB records a snapshot every 10 seconds by default, using its ordinary ingestion
+path.
 Engine write and query totals include the sampler and dashboard. The **Client
 HTTP submissions** series shows samples submitted by HTTP writers independently.
 The buffer threshold triggers a flush and can be exceeded during concurrent
 writes. Process memory, CPU, and thread metrics are collected on Linux.
 
-Use `--engine-metrics-interval-secs` to adjust the cadence, or set it to `0` to
-disable stored snapshots. If a snapshot interval exceeds the query lookback,
-increase `--query-lookback-ms` to avoid gaps between samples. Metric history shares the database's storage and has
-no automatic expiration. External monitors can scrape the live endpoint at
+Use `--engine-metrics-interval` (for example `30s`) to adjust the cadence, or
+set it to `0` to disable stored snapshots. If a snapshot interval exceeds the
+query lookback, increase `--query-lookback` to avoid gaps between samples.
+Metric history shares the database's storage and has no automatic expiration. External monitors can scrape the live endpoint at
 `http://localhost:8080/metrics` in Compose, including when snapshots are disabled.
 
 ## Grafana Queries
@@ -84,8 +125,8 @@ avg_over_time(pc_cpu_usage_percent{source="windows"}[5m])
 ```
 
 The server uses a five-minute lookback for plain metric selectors by default.
-Use `--query-lookback-ms` to set the maximum sample age in milliseconds.
-For example, `cargo run -- --query-lookback-ms 5000` sets a five-second lookback.
+Use `--query-lookback` to set the maximum sample age, in whole milliseconds.
+For example, `cargo run -- --query-lookback 5s` sets a five-second lookback.
 Use `0` to require an exact timestamp match. Functions such as
 `avg_over_time` use the window specified in the query.
 
@@ -111,4 +152,3 @@ cargo llvm-cov --all-features --html
 
 Open `target/llvm-cov/html/index.html` in a browser to see coverage by file and
 highlighted source lines. Run `cargo llvm-cov --all-features` for a terminal summary.
-

@@ -1,4 +1,4 @@
-use super::error::WalError;
+use super::error::AppendError;
 use super::lsn::Lsn;
 use std::mem;
 use std::sync::Mutex;
@@ -40,11 +40,11 @@ impl WalBuffer {
         }
     }
 
-    pub fn append(&self, record: &[u8]) -> Result<Appended, WalError> {
+    pub fn append(&self, record: &[u8]) -> Result<Appended, AppendError> {
         let mut g = self.inner.lock().unwrap();
 
         if g.closed {
-            return Err(WalError::Closed);
+            return Err(AppendError::Closed);
         }
 
         let before = g.buf.len();
@@ -108,14 +108,10 @@ impl WalBuffer {
         self.inner.lock().unwrap().closed
     }
 
-    pub fn mark_cut(&self) -> Result<Lsn, WalError> {
+    pub fn mark_cut(&self) -> Lsn {
         let mut g = self.inner.lock().unwrap();
 
-        if g.closed {
-            return Err(WalError::Closed);
-        }
-
         g.cut_at = Some(g.end);
-        Ok(Lsn(g.end))
+        Lsn(g.end)
     }
 }

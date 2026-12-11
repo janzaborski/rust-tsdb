@@ -150,7 +150,7 @@ impl Db {
         ] {
             snapshot[metric as usize] = snapshot[metric as usize].map(|ns| ns / 1e9);
         }
-        snapshot[Ready as usize] = Some(u8::from(self.is_ready()).into());
+        snapshot[Ready as usize] = Some(u8::from(self.is_running()).into());
         snapshot[Started as usize] = Some(metrics.start_ms as f64 / 1000.0);
         snapshot[Uptime as usize] = Some(metrics.started.elapsed().as_secs_f64());
         process_snapshot(&mut snapshot);
@@ -304,7 +304,7 @@ pub async fn run_engine_metrics(
         }
         let worker_db = Arc::clone(&db);
         let result = tokio::task::spawn_blocking(move || {
-            let write = if worker_db.is_ready() {
+            let write = if worker_db.is_running() {
                 let snapshot = worker_db.metric_snapshot();
                 sampler
                     .batch(unix_millis(), Instant::now(), snapshot)

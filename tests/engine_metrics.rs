@@ -94,7 +94,7 @@ async fn scrape_observes_ordinary_writes_and_failed_readiness_without_sampling()
     std::fs::create_dir(dir.path().join("segment-00000000000000000001.tmp")).unwrap();
     assert_eq!(
         submit(&app, "workload", &[11, 12]).await,
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::NO_CONTENT
     );
     assert_eq!(
         get(&app, "/readyz").await.0,

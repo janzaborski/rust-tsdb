@@ -4,14 +4,13 @@ mod prom;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::db::{Db, DbError, SeriesResult, WriteBatch};
+use crate::db::{Db, QueryError, SeriesResult, WriteBatch, WriteError};
 use crate::metrics::Metric;
 use crate::model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange};
-use crate::storage::wal::WalError;
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Query, State},
+    extract::{DefaultBodyLimit, FromRef, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -64,6 +63,24 @@ impl ApiConfigBuilder {
     }
 }
 
+#[derive(Clone)]
+struct ApiState {
+    db: Arc<Db>,
+    api_config: ApiConfig,
+}
+
+impl FromRef<ApiState> for Arc<Db> {
+    fn from_ref(api_state: &ApiState) -> Self {
+        Arc::clone(&api_state.db)
+    }
+}
+
+impl FromRef<ApiState> for ApiConfig {
+    fn from_ref(api_state: &ApiState) -> Self {
+        api_state.api_config.clone()
+    }
+}
+
 pub fn router(db: Arc<Db>, api_config: ApiConfig) -> Router {
     Router::new()
         .route(
@@ -87,9 +104,8 @@ pub fn router(db: Arc<Db>, api_config: ApiConfig) -> Router {
         .route("/api/v1/write", post(remote_write))
         .route("/debug/write_json", post(write_json))
         .route("/debug/read", get(read))
-        .layer(Extension(prom::QueryLookback(api_config.query_lookback_ms)))
         .layer(DefaultBodyLimit::max(decode::MAX_COMPRESSED))
-        .with_state(db)
+        .with_state(ApiState { db, api_config })
 }
 
 async fn engine_metrics(State(db): State<Arc<Db>>) -> Response {
@@ -149,16 +165,22 @@ async fn write(db: &Db, batch: WriteBatch) -> Response {
             db.wait(lsn).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (status(&e), e.to_string()).into_response(),
+        Err(e) => (write_error_status(&e), e.to_string()).into_response(),
     }
 }
 
-fn status(e: &DbError) -> StatusCode {
-    match e {
-        DbError::InvalidTimeRange { .. } | DbError::InvalidWriteBatch(_) => StatusCode::BAD_REQUEST,
-        DbError::Wal(WalError::RecordTooLarge(_)) => StatusCode::PAYLOAD_TOO_LARGE,
-        DbError::Wal(WalError::Closed) => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+fn write_error_status(write_error: &WriteError) -> StatusCode {
+    match write_error {
+        WriteError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        WriteError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+fn query_error_status(query_error: &QueryError) -> StatusCode {
+    match query_error {
+        QueryError::InvalidTimeRange { .. } => StatusCode::BAD_REQUEST,
+        QueryError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        QueryError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -225,7 +247,7 @@ async fn read(
 
     let results = db
         .query(&matchers, TimeRange::new(start, end))
-        .map_err(|e| (status(&e), e.to_string()))?;
+        .map_err(|e| (query_error_status(&e), e.to_string()))?;
     Ok(Json(to_matrix(results)))
 }
 

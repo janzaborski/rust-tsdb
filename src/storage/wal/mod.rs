@@ -10,7 +10,7 @@ pub mod segment;
 mod writer;
 
 pub use codec::LabelSetEncoding;
-pub use error::{CodecError, Corruption, WalError};
+pub use error::{AppendError, CodecError, Corruption, WalError};
 pub use lsn::{Durability, Lsn};
 pub use reader::RecoveryReport;
 pub use record::{RecordKind, SamplesEntry, SeriesEntry, WalRecord};
@@ -240,19 +240,19 @@ impl Wal {
         WalWriter::new(Arc::clone(&self.shared))
     }
 
-    pub fn mark_cut(&self) -> Result<CutTicket, WalError> {
-        let lsn = self.shared.buffer.mark_cut()?;
+    pub fn mark_cut(&self) -> CutTicket {
+        let lsn = self.shared.buffer.mark_cut();
         self.shared.progress.unpark_flusher();
 
-        Ok(CutTicket(lsn))
+        CutTicket(lsn)
     }
 
     pub fn wait_cut(&self, _ticket: CutTicket) -> u64 {
         self.shared.cut.wait()
     }
 
-    pub fn cut(&self) -> Result<u64, WalError> {
-        Ok(self.wait_cut(self.mark_cut()?))
+    pub fn cut(&self) -> u64 {
+        self.wait_cut(self.mark_cut())
     }
 
     pub fn remove_through(&self, id: u64) -> Result<usize, WalError> {

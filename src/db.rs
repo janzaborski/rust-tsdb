@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -10,7 +10,9 @@ use crate::metrics::{EngineMetrics, Metric};
 
 use crate::model::{LabelSet, Matcher, Sample, SeriesId, TimeRange};
 use crate::storage::segment::SegmentStore;
-use crate::storage::wal::{Durability, Lsn, ReplaySink, Wal, WalConfig, WalError, WalWriter};
+use crate::storage::wal::{
+    AppendError, Durability, Lsn, ReplaySink, Wal, WalConfig, WalError, WalWriter,
+};
 use crate::storage::{Index, Series, SharedIndex, StorageError};
 use thiserror::Error;
 
@@ -90,25 +92,94 @@ pub struct SeriesResult {
     pub samples: Vec<Sample>,
 }
 
+/// Errors from opening, flushing and shutting down the database.
 #[derive(Error, Debug)]
 pub enum DbError {
     #[error(transparent)]
     Storage(#[from] StorageError),
 
-    #[error("Invalid write batch: {0}")]
-    InvalidWriteBatch(String),
-
-    #[error("Invalid time range: start ({start}) must not exceed end ({end})")]
-    InvalidTimeRange { start: u64, end: u64 },
+    #[error(transparent)]
+    Wal(#[from] WalError),
 
     #[error("invalid database config: {0}")]
     Config(String),
 
-    #[error("database stopped after a storage failure; restart required")]
-    StorageFailed,
+    #[error("database state: {0}")]
+    Unavailable(DbState),
+}
+
+/// Errors from `Db::write`.
+#[derive(Error, Debug)]
+pub enum WriteError {
+    #[error("database state: {0}")]
+    Unavailable(DbState),
+
+    #[error("write too large: {0} bytes")]
+    TooLarge(usize),
+}
+
+/// Errors from `Db::query`.
+#[derive(Error, Debug)]
+pub enum QueryError {
+    #[error("invalid time range: start ({start}) must not exceed end ({end})")]
+    InvalidTimeRange { start: u64, end: u64 },
+
+    #[error("database state: {0}")]
+    Unavailable(DbState),
 
     #[error(transparent)]
-    Wal(#[from] WalError),
+    Storage(#[from] StorageError),
+}
+
+/// Lifecycle of a `Db`. It starts `Running`.
+/// A failed segment write moves it to `Failed` and `shutdown` to `Stopped`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbState {
+    Running = 0,
+    Failed = 1,
+    Stopped = 2,
+}
+
+impl DbState {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => DbState::Running,
+            1 => DbState::Failed,
+            2 => DbState::Stopped,
+            _ => unreachable!("only DbState values are stored"),
+        }
+    }
+
+    fn is_running(self) -> bool {
+        self == DbState::Running
+    }
+}
+
+impl std::fmt::Display for DbState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            DbState::Running => "running",
+            DbState::Failed => "failed",
+            DbState::Stopped => "stopped",
+        })
+    }
+}
+
+struct DbStateCell(AtomicU8);
+
+impl DbStateCell {
+    fn new(db_state: DbState) -> Self {
+        Self(AtomicU8::new(db_state as u8))
+    }
+
+    fn load(&self) -> DbState {
+        DbState::from_u8(self.0.load(Ordering::Acquire))
+    }
+
+    fn store(&self, db_state: DbState) {
+        self.0.store(db_state as u8, Ordering::Release);
+    }
 }
 
 pub struct Db {
@@ -122,7 +193,7 @@ pub struct Db {
     flushing_samples: AtomicUsize,
     pub(crate) metrics: Arc<EngineMetrics>,
     max_buffer_samples: usize,
-    failed: AtomicBool,
+    db_state: DbStateCell,
     durability: Durability,
 }
 
@@ -163,7 +234,7 @@ impl Db {
             flushing_samples: AtomicUsize::new(0),
             metrics,
             max_buffer_samples: max_buffer_samples.get(),
-            failed: AtomicBool::new(false),
+            db_state: DbStateCell::new(DbState::Running),
             disk: Mutex::new(disk),
             wal,
             wal_writer,
@@ -178,7 +249,7 @@ impl Db {
         Ok(db)
     }
 
-    pub fn write(&self, batch: WriteBatch) -> Result<Lsn, DbError> {
+    pub fn write(&self, batch: WriteBatch) -> Result<Lsn, WriteError> {
         let started = Instant::now();
         self.metrics.add(Metric::Offered, batch.sample_count());
         let result = self.write_batch(batch);
@@ -190,12 +261,13 @@ impl Db {
         result
     }
 
-    fn write_batch(&self, batch: WriteBatch) -> Result<Lsn, DbError> {
-        if self.failed.load(Ordering::Relaxed) {
-            return Err(DbError::StorageFailed);
-        }
-
+    fn write_batch(&self, batch: WriteBatch) -> Result<Lsn, WriteError> {
         let generation = self.generation.read().unwrap();
+
+        let db_state = self.db_state();
+        if db_state != DbState::Running {
+            return Err(WriteError::Unavailable(db_state));
+        }
 
         let mut new_series: Vec<Arc<Series>> = Vec::new();
         let mut logging = HashSet::new();
@@ -211,10 +283,16 @@ impl Db {
             entries.push((series, samples));
         }
 
-        let lsn = self.wal_writer.append(
-            new_series.iter().map(|s| (s.id, &*s.labels)),
-            entries.iter().map(|(s, samples)| (s.id, &samples[..])),
-        )?;
+        let lsn = self
+            .wal_writer
+            .append(
+                new_series.iter().map(|s| (s.id, &*s.labels)),
+                entries.iter().map(|(s, samples)| (s.id, &samples[..])),
+            )
+            .map_err(|append_error| match append_error {
+                AppendError::RecordTooLarge(bytes) => WriteError::TooLarge(bytes),
+                AppendError::Closed => unreachable!("WAL closed while Db is alive"),
+            })?;
 
         for series in &new_series {
             series.lock().mark_logged(*generation);
@@ -244,9 +322,12 @@ impl Db {
         self.metrics.add(Metric::Duplicate, duplicate);
         self.metrics.add(Metric::OutOfOrder, out_of_order);
 
-        if self.buffered_samples.load(Ordering::Relaxed) >= self.max_buffer_samples {
-            self.flush_if_at_least(self.max_buffer_samples)?;
+        if self.buffered_samples.load(Ordering::Relaxed) >= self.max_buffer_samples
+            && let Err(flush_error) = self.flush_if_at_least(self.max_buffer_samples)
+        {
+            tracing::warn!(%flush_error, "flush triggered by a write failed");
         }
+
         Ok(lsn)
     }
 
@@ -259,8 +340,19 @@ impl Db {
         }
     }
 
-    pub fn is_ready(&self) -> bool {
-        !self.failed.load(Ordering::Relaxed)
+    pub fn is_running(&self) -> bool {
+        self.db_state().is_running()
+    }
+
+    /// Stops accepting writes and queries, then flushes everything buffered.
+    pub fn shutdown(&self) -> Result<(), DbError> {
+        let mut disk = self.disk.lock().unwrap();
+        let state = self.db_state();
+        if !state.is_running() {
+            return Err(DbError::Unavailable(state));
+        }
+        self.db_state.store(DbState::Stopped);
+        self.flush_locked(&mut disk)
     }
 
     pub fn flush(&self) -> Result<(), DbError> {
@@ -269,15 +361,19 @@ impl Db {
 
     fn flush_if_at_least(&self, min: usize) -> Result<(), DbError> {
         let mut disk = self.disk.lock().unwrap();
-        if self.failed.load(Ordering::Relaxed) {
-            return Err(DbError::StorageFailed);
+        let state = self.db_state();
+        if !state.is_running() {
+            return Err(DbError::Unavailable(state));
         }
         if self.buffered_samples.load(Ordering::Relaxed) < min {
             return Ok(());
         }
+        self.flush_locked(&mut disk)
+    }
 
+    fn flush_locked(&self, disk: &mut SegmentStore) -> Result<(), DbError> {
         let started = Instant::now();
-        let result = self.flush_to_disk(&mut disk);
+        let result = self.flush_to_disk(disk);
         self.metrics.time(Metric::FlushTime, started.elapsed());
         self.metrics.add(Metric::Flushes, 1);
         if result.is_err() {
@@ -289,7 +385,7 @@ impl Db {
     fn flush_to_disk(&self, disk: &mut SegmentStore) -> Result<(), DbError> {
         let ticket = {
             let mut generation = self.generation.write().unwrap();
-            let ticket = self.wal.mark_cut()?;
+            let ticket = self.wal.mark_cut();
             *generation += 1;
             ticket
         };
@@ -318,7 +414,7 @@ impl Db {
         drop(table);
         self.flushing_samples.fetch_sub(taken, Ordering::Relaxed);
         if let Err(e) = result {
-            self.failed.store(true, Ordering::Relaxed);
+            self.db_state.store(DbState::Failed);
             return Err(e.into());
         }
         self.buffered_samples.fetch_sub(taken, Ordering::Relaxed);
@@ -361,7 +457,7 @@ impl Db {
         &self,
         matchers: &[Matcher],
         range: TimeRange,
-    ) -> Result<Vec<SeriesResult>, DbError> {
+    ) -> Result<Vec<SeriesResult>, QueryError> {
         let started = Instant::now();
         let result = self.query_range(matchers, range);
         self.metrics.time(Metric::QueryTime, started.elapsed());
@@ -383,15 +479,16 @@ impl Db {
         &self,
         matchers: &[Matcher],
         range: TimeRange,
-    ) -> Result<Vec<SeriesResult>, DbError> {
+    ) -> Result<Vec<SeriesResult>, QueryError> {
         if range.start > range.end {
-            return Err(DbError::InvalidTimeRange {
+            return Err(QueryError::InvalidTimeRange {
                 start: range.start,
                 end: range.end,
             });
         }
-        if self.failed.load(Ordering::Relaxed) {
-            return Err(DbError::StorageFailed);
+        let state = self.db_state();
+        if !state.is_running() {
+            return Err(QueryError::Unavailable(state));
         }
         let series = self.index.series(matchers);
         let ids: Vec<SeriesId> = series.iter().map(|s| s.id).collect();
@@ -412,6 +509,10 @@ impl Db {
             });
         }
         Ok(out)
+    }
+
+    pub fn db_state(&self) -> DbState {
+        self.db_state.load()
     }
 }
 
@@ -440,7 +541,7 @@ impl ReplaySink for Replay<'_> {
 #[cfg(test)]
 pub(crate) struct TestDb {
     db: Db,
-    _dir: tempfile::TempDir, // declared after `db`: dropped after it
+    _dir: tempfile::TempDir, // keep in this order
 }
 
 #[cfg(test)]
@@ -448,7 +549,7 @@ impl TestDb {
     pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db_config = DbConfig::builder(dir.path())
-            .max_buffer_samples(NonZeroUsize::new(usize::MAX / 2).unwrap()) // never flushes
+            .max_buffer_samples(NonZeroUsize::new(usize::MAX / 2).unwrap())
             .build()
             .unwrap();
         let db = Db::open(db_config).unwrap();
@@ -603,17 +704,71 @@ mod tests {
         assert!(Db::open(db_config(&dir.0, 1)).is_err());
 
         fs::create_dir(dir.0.join("segment-00000000000000000000.tmp")).unwrap();
-        assert!(
+        // The write succeeds; the flush it triggers fails and stops the database.
+        db.write(WriteBatch {
+            series: vec![(labels("a"), vec![Sample::new(1, 1.0)])],
+        })
+        .unwrap();
+        assert_eq!(db.db_state(), DbState::Failed);
+        assert!(matches!(
             db.write(WriteBatch {
-                series: vec![(labels("a"), vec![Sample::new(1, 1.0)])],
-            })
-            .is_err()
-        );
+                series: vec![(labels("a"), vec![Sample::new(2, 1.0)])],
+            }),
+            Err(WriteError::Unavailable(DbState::Failed))
+        ));
         assert!(matches!(
             db.query(&[], TimeRange::new(0, 1)),
-            Err(DbError::StorageFailed)
+            Err(QueryError::Unavailable(DbState::Failed))
         ));
-        assert!(matches!(db.flush(), Err(DbError::StorageFailed)));
+        assert!(matches!(
+            db.flush(),
+            Err(DbError::Unavailable(DbState::Failed))
+        ));
+        assert!(matches!(
+            db.shutdown(),
+            Err(DbError::Unavailable(DbState::Failed))
+        ));
+    }
+
+    #[test]
+    fn shutdown_flushes_then_rejects_everything() {
+        let dir = TestDir::new();
+        let db = Db::open(db_config(&dir.0, 100)).unwrap();
+        db.write(WriteBatch {
+            series: vec![(labels("a"), vec![Sample::new(1, 1.0)])],
+        })
+        .unwrap();
+
+        db.shutdown().unwrap();
+        assert_eq!(db.db_state(), DbState::Stopped);
+        assert_eq!(db.buffered_samples.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            db.write(WriteBatch {
+                series: vec![(labels("a"), vec![Sample::new(2, 1.0)])],
+            }),
+            Err(WriteError::Unavailable(DbState::Stopped))
+        ));
+        assert!(matches!(
+            db.query(&[], TimeRange::new(0, 2)),
+            Err(QueryError::Unavailable(DbState::Stopped))
+        ));
+        assert!(matches!(
+            db.flush(),
+            Err(DbError::Unavailable(DbState::Stopped))
+        ));
+        assert!(matches!(
+            db.shutdown(),
+            Err(DbError::Unavailable(DbState::Stopped))
+        ));
+        drop(db);
+
+        // The sample was in a segment, not just the WAL, before the restart.
+        fs::remove_dir_all(dir.0.join("wal")).unwrap();
+        let db = Db::open(db_config(&dir.0, 100)).unwrap();
+        assert_eq!(
+            db.query(&[], TimeRange::new(0, 2)).unwrap()[0].samples,
+            vec![Sample::new(1, 1.0)]
+        );
     }
 
     #[test]
@@ -664,7 +819,7 @@ mod tests {
         let range = TimeRange::new(200, 100);
         assert!(matches!(
             db.query(&[], range),
-            Err(DbError::InvalidTimeRange {
+            Err(QueryError::InvalidTimeRange {
                 start: 200,
                 end: 100
             })
@@ -676,7 +831,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             db.query(&[], range),
-            Err(DbError::InvalidTimeRange {
+            Err(QueryError::InvalidTimeRange {
                 start: 200,
                 end: 100
             })

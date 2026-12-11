@@ -186,7 +186,7 @@ fn cut_and_remove_drop_only_what_came_before() {
         let w = wal.writer();
         w.append([(SeriesId(1), &labels("a"))], [(SeriesId(1), &[s(1)][..])])
             .unwrap();
-        let cut = wal.cut().unwrap();
+        let cut = wal.cut();
         w.append([(SeriesId(1), &labels("a"))], [(SeriesId(1), &[s(2)][..])])
             .unwrap();
         wal.remove_through(cut).unwrap();
@@ -209,7 +209,7 @@ fn close_writes_everything_and_rejects_later_appends() {
 
     assert!(matches!(
         w.append_samples([(SeriesId(1), &[s(2)][..])]),
-        Err(WalError::Closed)
+        Err(AppendError::Closed)
     ));
     assert_eq!(reopen(dir.path()).of(&labels("a")), [s(1)]);
 }
@@ -223,7 +223,7 @@ fn oversized_record_is_rejected() {
         .writer()
         .append_samples([(SeriesId(1), &big[..])])
         .unwrap_err();
-    assert!(matches!(err, WalError::RecordTooLarge(_)));
+    assert!(matches!(err, AppendError::RecordTooLarge(_)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
