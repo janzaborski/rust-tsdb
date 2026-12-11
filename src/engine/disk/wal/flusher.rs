@@ -2,7 +2,7 @@ use super::buffer::Taken;
 use super::lsn::Lsn;
 use super::segment::ActiveSegment;
 use super::{Shared, WalConfig};
-use crate::metrics::Metric;
+use crate::engine::metrics::Metric;
 use std::io;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex};

@@ -1,7 +1,7 @@
 use crate::{
     Db, QueryError,
-    api::{ApiConfig, query_error_status},
     query::{self, EvaluateError},
+    server::api::{ApiConfig, query_error_status},
 };
 use axum::{
     Json,

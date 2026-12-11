@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::metrics::{EngineMetrics, Metric};
+use crate::engine::metrics::{EngineMetrics, Metric};
 
 pub const DEFAULT_SEGMENT_MAX_BYTES: NonZeroU64 = NonZeroU64::new(128 << 20).unwrap();
 pub const DEFAULT_FLUSH_THRESHOLD: NonZeroUsize = NonZeroUsize::new(4 << 20).unwrap();

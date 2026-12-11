@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::metrics::{EngineMetrics, Metric};
+use crate::engine::metrics::{EngineMetrics, Metric};
+use crate::engine::{Index, Series, StorageError};
 use crate::model::{LabelSet, Sample, SeriesId, TimeRange};
-use crate::storage::{Index, Series, StorageError};
 
 const MAGIC: &[u8; 8] = b"MiNItsDB";
 

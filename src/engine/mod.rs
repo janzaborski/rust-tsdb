@@ -1,14 +1,14 @@
-//! Storage interfaces and in-memory implementations.
+//! The storage engine: in-memory series, the write-ahead log and data segments.
 
 use thiserror::Error;
 
-pub mod index;
-pub mod segment;
-pub mod series;
-pub mod wal;
+pub(crate) mod db;
+pub mod disk;
+pub mod memory;
+pub(crate) mod metrics;
 
-pub use index::{Index, SharedIndex};
-pub use series::Series;
+pub use memory::index::{Index, SharedIndex};
+pub use memory::series::Series;
 
 #[derive(Error, Debug)]
 pub enum StorageError {

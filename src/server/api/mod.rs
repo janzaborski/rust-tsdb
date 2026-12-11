@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use crate::db::{Db, QueryError, SeriesResult, WriteBatch, WriteError};
-use crate::metrics::Metric;
+use crate::engine::db::{Db, QueryError, SeriesResult, WriteBatch, WriteError};
+use crate::engine::metrics::Metric;
 use crate::model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange};
 use axum::{
     Json, Router,

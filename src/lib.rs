@@ -1,17 +1,14 @@
-mod api;
-mod db;
-mod metrics;
+pub mod engine;
 pub mod model;
-pub mod storage;
+mod query;
+mod server;
 
-pub use api::{
+pub use engine::db::{
+    DEFAULT_DURABILITY, DEFAULT_MAX_BUFFER_SAMPLES, Db, DbConfig, DbConfigBuilder, DbError,
+    DbState, QueryError, SeriesResult, WriteBatch, WriteError,
+};
+pub use engine::metrics::{DEFAULT_ENGINE_METRICS_INTERVAL, run_engine_metrics};
+pub use server::api::{
     ApiConfig, ApiConfigBuilder, DEFAULT_MAX_DECOMPRESSED_BODY_BYTES,
     DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS, router,
 };
-pub use db::{
-    DEFAULT_DURABILITY, DEFAULT_MAX_BUFFER_SAMPLES, Db, DbConfig, DbConfigBuilder, DbError,
-    QueryError, SeriesResult, WriteBatch, WriteError,
-};
-pub use metrics::{DEFAULT_ENGINE_METRICS_INTERVAL, run_engine_metrics};
-
-mod query;

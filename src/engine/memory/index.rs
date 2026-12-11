@@ -2,8 +2,8 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use crate::engine::memory::series::Series;
 use crate::model::{LabelSet, Matcher, MatcherOperator, SeriesId};
-use crate::storage::series::Series;
 
 #[derive(Default)]
 struct NameEntry {

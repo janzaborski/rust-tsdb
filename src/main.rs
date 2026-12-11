@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use tsdb::storage::wal::{
+use tsdb::engine::disk::wal::{
     DEFAULT_BUFFER_CAPACITY, DEFAULT_FLUSH_INTERVAL, DEFAULT_FLUSH_THRESHOLD,
     DEFAULT_GROUP_COMMIT_BYTES, DEFAULT_GROUP_COMMIT_DELAY, DEFAULT_SEGMENT_MAX_BYTES,
     DEFAULT_SYNC_INTERVAL, DEFAULT_USE_WRITEBACK, Durability, GroupCommit, WalConfig,

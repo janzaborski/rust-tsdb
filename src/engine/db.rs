@@ -6,14 +6,14 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
-use crate::metrics::{EngineMetrics, Metric};
+use crate::engine::metrics::{EngineMetrics, Metric};
 
-use crate::model::{LabelSet, Matcher, Sample, SeriesId, TimeRange};
-use crate::storage::segment::SegmentStore;
-use crate::storage::wal::{
+use crate::engine::disk::segment::SegmentStore;
+use crate::engine::disk::wal::{
     AppendError, Durability, Lsn, ReplaySink, Wal, WalConfig, WalError, WalWriter,
 };
-use crate::storage::{Index, Series, SharedIndex, StorageError};
+use crate::engine::{Index, Series, SharedIndex, StorageError};
+use crate::model::{LabelSet, Matcher, Sample, SeriesId, TimeRange};
 use thiserror::Error;
 
 pub const DEFAULT_MAX_BUFFER_SAMPLES: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();

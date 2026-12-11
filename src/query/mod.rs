@@ -473,7 +473,7 @@ mod tests {
     use super::*;
     use crate::{
         WriteBatch,
-        db::TestDb,
+        engine::db::TestDb,
         model::{LabelSet, Sample},
     };
     fn evaluate(
