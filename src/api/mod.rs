@@ -2,6 +2,7 @@ mod decode;
 mod prom;
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use crate::db::{Db, QueryError, SeriesResult, WriteBatch, WriteError};
@@ -15,14 +16,19 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use decode::DecodeError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub const DEFAULT_QUERY_LOOKBACK_MS: u64 = 300_000;
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: NonZeroUsize = NonZeroUsize::new(16 << 20).unwrap();
+pub const DEFAULT_MAX_DECOMPRESSED_BODY_BYTES: NonZeroUsize = NonZeroUsize::new(32 << 20).unwrap();
 
 #[derive(Clone, Debug)]
 pub struct ApiConfig {
     pub(crate) query_lookback_ms: u64,
+    pub(crate) max_request_body_bytes: NonZeroUsize,
+    pub(crate) max_decompressed_body_bytes: NonZeroUsize,
 }
 
 #[must_use]
@@ -35,6 +41,8 @@ impl ApiConfig {
         ApiConfigBuilder {
             api_config: Self {
                 query_lookback_ms: DEFAULT_QUERY_LOOKBACK_MS,
+                max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+                max_decompressed_body_bytes: DEFAULT_MAX_DECOMPRESSED_BODY_BYTES,
             },
         }
     }
@@ -55,6 +63,21 @@ impl ApiConfigBuilder {
     /// Zero requires a sample at the evaluation timestamp.
     pub fn query_lookback_ms(mut self, query_lookback_ms: u64) -> Self {
         self.api_config.query_lookback_ms = query_lookback_ms;
+        self
+    }
+
+    /// Largest request body accepted on any endpoint, as received (compressed for remote write).
+    pub fn max_request_body_bytes(mut self, max_request_body_bytes: NonZeroUsize) -> Self {
+        self.api_config.max_request_body_bytes = max_request_body_bytes;
+        self
+    }
+
+    /// Largest remote-write body accepted after snappy decompression.
+    pub fn max_decompressed_body_bytes(
+        mut self,
+        max_decompressed_body_bytes: NonZeroUsize,
+    ) -> Self {
+        self.api_config.max_decompressed_body_bytes = max_decompressed_body_bytes;
         self
     }
 
@@ -104,7 +127,9 @@ pub fn router(db: Arc<Db>, api_config: ApiConfig) -> Router {
         .route("/api/v1/write", post(remote_write))
         .route("/debug/write_json", post(write_json))
         .route("/debug/read", get(read))
-        .layer(DefaultBodyLimit::max(decode::MAX_COMPRESSED))
+        .layer(DefaultBodyLimit::max(
+            api_config.max_request_body_bytes.get(),
+        ))
         .with_state(ApiState { db, api_config })
 }
 
@@ -122,13 +147,36 @@ async fn engine_metrics(State(db): State<Arc<Db>>) -> Response {
     }
 }
 
-async fn remote_write(State(db): State<Arc<Db>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn remote_write(
+    State(db): State<Arc<Db>>,
+    State(api_config): State<ApiConfig>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(e) = check_remote_headers(&headers) {
         return e.into_response();
     }
-    match decode::decompress(&body).and_then(|raw| decode::decode_write_request(&raw)) {
+    match decode::decompress(&body, api_config.max_decompressed_body_bytes.get())
+        .and_then(|raw| decode::decode_write_request(&raw))
+    {
         Ok(series) => write(&db, WriteBatch { series }).await,
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(decode_error) => {
+            (decode_error_status(&decode_error), decode_error.to_string()).into_response()
+        }
+    }
+}
+
+fn decode_error_status(decode_error: &DecodeError) -> StatusCode {
+    match decode_error {
+        DecodeError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+        DecodeError::Snappy(_)
+        | DecodeError::Truncated
+        | DecodeError::Varint
+        | DecodeError::WireType(..)
+        | DecodeError::Utf8
+        | DecodeError::EmptyLabelName
+        | DecodeError::DuplicateLabel(_)
+        | DecodeError::NegativeTimestamp(_) => StatusCode::BAD_REQUEST,
     }
 }
 

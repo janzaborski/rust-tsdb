@@ -11,7 +11,8 @@ use tsdb::storage::wal::{
 };
 use tsdb::{
     ApiConfig, DEFAULT_DURABILITY, DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
-    DEFAULT_QUERY_LOOKBACK_MS, Db, DbConfig, router, run_engine_metrics,
+    DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,
+    Db, DbConfig, router, run_engine_metrics,
 };
 
 const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:9090";
@@ -52,6 +53,16 @@ struct Args {
     /// Interval between stored engine snapshots, e.g. 10s. Use 0 to keep only live scrapes.
     #[arg(long, default_value_t = humantime::Duration::from(DEFAULT_ENGINE_METRICS_INTERVAL))]
     engine_metrics_interval: humantime::Duration,
+
+    /// Largest request body accepted on any endpoint, as received
+    /// (still compressed for remote write). Larger requests get 413.
+    #[arg(long, default_value_t = DEFAULT_MAX_REQUEST_BODY_BYTES)]
+    max_request_body_bytes: NonZeroUsize,
+
+    /// Largest remote-write body accepted after snappy decompression.
+    /// Larger requests get 413.
+    #[arg(long, default_value_t = DEFAULT_MAX_DECOMPRESSED_BODY_BYTES)]
+    max_decompressed_body_bytes: NonZeroUsize,
 
     /// Size at which the active WAL segment is closed and a new one started.
     #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_SEGMENT_MAX_BYTES)]
@@ -152,6 +163,8 @@ impl Args {
             u64::try_from(self.query_lookback.as_millis()).expect("checked by parse_whole_millis");
         ApiConfig::builder()
             .query_lookback_ms(query_lookback_ms)
+            .max_request_body_bytes(self.max_request_body_bytes)
+            .max_decompressed_body_bytes(self.max_decompressed_body_bytes)
             .build()
     }
 }

@@ -25,6 +25,12 @@ The most commonly changed flags:
 | `--durability` | `none` | What a write waits for before it is acknowledged: `none` or `written` |
 | `--query-lookback` | `5m` | Maximum age of a sample for plain metric selectors |
 | `--engine-metrics-interval` | `10s` | Interval between stored engine snapshots; `0` disables them |
+| `--max-request-body-bytes` | `16777216` (16 MiB) | Largest request body on any endpoint, as received |
+| `--max-decompressed-body-bytes` | `33554432` (32 MiB) | Largest remote-write body after snappy decompression |
+
+Requests over either size limit are rejected with `413 Payload Too Large`. The
+second limit is checked before decompressing, so an oversized body is never
+expanded in memory.
 
 With `--durability none`, a write is acknowledged once its record is in the
 write-ahead log's memory buffer, so a process crash can lose the most recent
