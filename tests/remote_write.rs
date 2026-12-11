@@ -7,8 +7,9 @@ use axum::{
 };
 use serde_json::{Value, json};
 use snap::raw::Encoder;
+use tempfile::TempDir;
 use tower::ServiceExt;
-use tsdb::{Db, router};
+use tsdb::{ApiConfig, Db, DbConfig, router};
 
 const WRITE_REQUEST: &str = "application/x-protobuf; proto=prometheus.WriteRequest";
 type Labels<'a> = &'a [(&'a str, &'a [u8])];
@@ -72,6 +73,14 @@ async fn write(
     (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
+/// A router over a fresh database. Keep the `TempDir` alive as long as the router:
+/// dropping it deletes the directory under the open database.
+fn app() -> (TempDir, Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(DbConfig::new(dir.path())).unwrap();
+    (dir, router(Arc::new(db), ApiConfig::new()))
+}
+
 async fn read(app: &Router) -> Value {
     let response = app
         .clone()
@@ -90,7 +99,7 @@ async fn read(app: &Router) -> Value {
 
 #[tokio::test]
 async fn remote_write_preserves_samples_and_canonicalizes_label_order() {
-    let app = router(Arc::new(Db::new()));
+    let (_dir, app) = app();
     let mut request = Vec::new();
     series(
         &mut request,
@@ -131,7 +140,7 @@ async fn remote_write_preserves_samples_and_canonicalizes_label_order() {
 
 #[tokio::test]
 async fn remote_write_ignores_unknown_protobuf_fields_and_series_without_samples() {
-    let app = router(Arc::new(Db::new()));
+    let (_dir, app) = app();
 
     // Field 15 is unknown at each level. Exercise each supported wire encoding.
     let mut name = vec![0x78, 0x96, 0x01]; // Varint 150.
@@ -175,7 +184,7 @@ async fn remote_write_ignores_unknown_protobuf_fields_and_series_without_samples
 
 #[tokio::test]
 async fn remote_write_rejects_bad_headers_and_payloads_without_ingesting() {
-    let app = router(Arc::new(Db::new()));
+    let (_dir, app) = app();
     let mut seed = Vec::new();
     series(
         &mut seed,
@@ -255,15 +264,15 @@ async fn remote_write_rejects_bad_headers_and_payloads_without_ingesting() {
 
 #[tokio::test]
 async fn remote_write_enforces_compressed_and_decompressed_limits() {
-    let app = router(Arc::new(Db::new()));
+    let (_dir, app) = app();
     let (status, _) = write(&app, WRITE_REQUEST, "snappy", vec![0; (16 << 20) + 1]).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 
     let oversized = snappy(&vec![0; (32 << 20) + 1]);
     assert!(oversized.len() < 16 << 20);
     let (status, body) = write(&app, WRITE_REQUEST, "snappy", oversized).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.contains("decompressed body exceeds"), "{body}");
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert!(body.contains("more than the limit"), "{body}");
     assert_eq!(read(&app).await["data"]["result"], json!([]));
 
     let mut request = Vec::new();

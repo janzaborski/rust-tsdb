@@ -1,6 +1,12 @@
-use crate::{Db, query};
+use super::ApiConfig;
+use super::status::query_error_status;
+use crate::{
+    Db, QueryError,
+    query::{self, EvaluateError},
+};
+
 use axum::{
-    Extension, Json,
+    Json,
     extract::{
         Form, Path, Query, State,
         rejection::{FormRejection, QueryRejection},
@@ -15,46 +21,46 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Copy)]
-pub(super) struct QueryLookback(pub u64);
-
 pub async fn instant_get(
     State(db): State<Arc<Db>>,
-    Extension(lookback): Extension<QueryLookback>,
+    State(api_config): State<ApiConfig>,
     params: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Response {
     match params {
-        Ok(Query(p)) => run(db, p, true, lookback.0).await,
+        Ok(Query(p)) => run(db, p, true, api_config.query_lookback_ms).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
+
 pub async fn instant_post(
     State(db): State<Arc<Db>>,
-    Extension(lookback): Extension<QueryLookback>,
+    State(api_config): State<ApiConfig>,
     params: Result<Form<HashMap<String, String>>, FormRejection>,
 ) -> Response {
     match params {
-        Ok(Form(p)) => run(db, p, true, lookback.0).await,
+        Ok(Form(p)) => run(db, p, true, api_config.query_lookback_ms).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
+
 pub async fn range_get(
     State(db): State<Arc<Db>>,
-    Extension(lookback): Extension<QueryLookback>,
+    State(api_config): State<ApiConfig>,
     params: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Response {
     match params {
-        Ok(Query(p)) => run(db, p, false, lookback.0).await,
+        Ok(Query(p)) => run(db, p, false, api_config.query_lookback_ms).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
+
 pub async fn range_post(
     State(db): State<Arc<Db>>,
-    Extension(lookback): Extension<QueryLookback>,
+    State(api_config): State<ApiConfig>,
     params: Result<Form<HashMap<String, String>>, FormRejection>,
 ) -> Response {
     match params {
-        Ok(Form(p)) => run(db, p, false, lookback.0).await,
+        Ok(Form(p)) => run(db, p, false, api_config.query_lookback_ms).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -118,11 +124,8 @@ fn discovery_params(params: CatalogParams) -> Result<(Vec<query::Selector>, usiz
 }
 
 async fn discover(db: Arc<Db>, name: Option<String>, params: CatalogParams) -> Response {
-    if !db.is_ready() {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "database unavailable; restart required".into(),
-        );
+    if !db.is_running() {
+        return query_error(&QueryError::Unavailable(db.db_state()));
     }
     let (selectors, limit) = match discovery_params(params) {
         Ok(params) => params,
@@ -161,14 +164,36 @@ async fn discover(db: Arc<Db>, name: Option<String>, params: CatalogParams) -> R
 }
 
 fn error(status: StatusCode, message: String) -> Response {
-    (status, Json(json!({"status":"error","errorType":if status==StatusCode::BAD_REQUEST {"bad_data"} else {"execution"},"error":message}))).into_response()
+    let error_type = match status {
+        StatusCode::BAD_REQUEST => "bad_data",
+        StatusCode::UNPROCESSABLE_ENTITY => "execution",
+        StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+        _ => "internal",
+    };
+    (
+        status,
+        Json(json!({"status":"error","errorType":error_type,"error":message})),
+    )
+        .into_response()
 }
+
+fn query_error(query_error: &QueryError) -> Response {
+    error(query_error_status(query_error), query_error.to_string())
+}
+
+fn evaluate_error(evaluate_error: &EvaluateError) -> Response {
+    match evaluate_error {
+        EvaluateError::Invalid(message) => error(StatusCode::BAD_REQUEST, message.clone()),
+        EvaluateError::TooMuchData(message) => {
+            error(StatusCode::UNPROCESSABLE_ENTITY, message.clone())
+        }
+        EvaluateError::Query(query_error_value) => query_error(query_error_value),
+    }
+}
+
 async fn run(db: Arc<Db>, p: HashMap<String, String>, instant: bool, lookback_ms: u64) -> Response {
-    if !db.is_ready() {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "database unavailable; restart required".into(),
-        );
+    if !db.is_running() {
+        return query_error(&QueryError::Unavailable(db.db_state()));
     }
     let params = || -> Result<_, String> {
         let get = |k: &str| {
@@ -208,14 +233,7 @@ async fn run(db: Arc<Db>, p: HashMap<String, String>, instant: bool, lookback_ms
     .await
     {
         Ok(Ok(data)) => Json(json!({"status":"success","data":data})).into_response(),
-        Ok(Err(e)) => error(
-            if e.contains("restart required") {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::UNPROCESSABLE_ENTITY
-            },
-            e,
-        ),
+        Ok(Err(evaluate_error_value)) => evaluate_error(&evaluate_error_value),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -226,7 +244,7 @@ pub async fn buildinfo() -> Json<serde_json::Value> {
 }
 
 pub async fn ready(State(db): State<Arc<Db>>) -> StatusCode {
-    if db.is_ready() {
+    if db.is_running() {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE

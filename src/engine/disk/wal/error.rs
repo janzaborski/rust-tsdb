@@ -35,15 +35,21 @@ pub enum WalError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
-    #[error("record too large: {0} bytes")]
-    RecordTooLarge(usize),
-
     #[error("corrupt record in segment {segment_id} at offset {offset}: {reason}")]
     Corrupt {
         segment_id: u64,
         offset: u64,
         reason: Corruption,
     },
+
+    #[error("invalid WAL config: {0}")]
+    Config(String),
+}
+
+#[derive(Error, Debug)]
+pub enum AppendError {
+    #[error("record too large: {0} bytes")]
+    RecordTooLarge(usize),
 
     #[error("WAL is closed")]
     Closed,

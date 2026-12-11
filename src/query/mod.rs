@@ -1,5 +1,5 @@
 use crate::{
-    Db,
+    Db, QueryError,
     model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange},
 };
 use serde_json::{Value, json};
@@ -344,6 +344,18 @@ pub fn step(s: &str) -> Result<u64, String> {
     Ok(n)
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum EvaluateError {
+    #[error("{0}")]
+    Invalid(String),
+
+    #[error("{0}")]
+    TooMuchData(String),
+
+    #[error(transparent)]
+    Query(#[from] QueryError),
+}
+
 pub fn evaluate(
     db: &Db,
     expr: Expr,
@@ -352,15 +364,17 @@ pub fn evaluate(
     step: u64,
     instant: bool,
     lookback_ms: u64,
-) -> Result<Value, String> {
+) -> Result<Value, EvaluateError> {
     if start > end || step == 0 {
-        return Err("invalid time range or step".into());
+        return Err(EvaluateError::Invalid("invalid time range or step".into()));
     }
     let count = ((end - start) / step)
         .checked_add(1)
-        .ok_or("evaluation count overflow")?;
+        .ok_or_else(|| EvaluateError::Invalid("evaluation count overflow".into()))?;
     if count > 11_000 {
-        return Err("query exceeds 11000 evaluation times".into());
+        return Err(EvaluateError::TooMuchData(
+            "query exceeds 11000 evaluation times".into(),
+        ));
     }
     let times = || (0..count).map(|k| start + k * step);
     let mut result = Vec::new();
@@ -384,12 +398,10 @@ pub fn evaluate(
                 Expr::Scalar(_) => unreachable!(),
             };
             let lookback = window.map_or(lookback_ms, |(_, duration)| duration);
-            let series = db
-                .query(
-                    &selector.index_matchers(),
-                    TimeRange::new(start.saturating_sub(lookback), end),
-                )
-                .map_err(|e| e.to_string())?;
+            let series = db.query(
+                &selector.index_matchers(),
+                TimeRange::new(start.saturating_sub(lookback), end),
+            )?;
             let mut points = 0;
             for s in series {
                 if !selector.matches(&s.labels) {
@@ -430,7 +442,9 @@ pub fn evaluate(
                     };
                     points += 1;
                     if points > 1_000_000 {
-                        return Err("query exceeds 1000000 result points".into());
+                        return Err(EvaluateError::TooMuchData(
+                            "query exceeds 1000000 result points".into(),
+                        ));
                     }
                     values.push(json!([t as f64 / 1000.0, value]));
                 }
@@ -459,6 +473,7 @@ mod tests {
     use super::*;
     use crate::{
         WriteBatch,
+        engine::db::TestDb,
         model::{LabelSet, Sample},
     };
     fn evaluate(
@@ -468,7 +483,7 @@ mod tests {
         end: u64,
         step: u64,
         instant: bool,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, EvaluateError> {
         super::evaluate(
             db,
             expr,
@@ -499,7 +514,7 @@ mod tests {
     }
     #[test]
     fn lookback_and_grid() {
-        let db = Db::new();
+        let db = TestDb::new();
         db.write(WriteBatch {
             series: vec![(
                 LabelSet::from_pairs([("__name__", "cpu")]),
@@ -571,7 +586,7 @@ mod tests {
 
     #[test]
     fn window_functions_use_only_samples_inside_the_window() {
-        let db = Db::new();
+        let db = TestDb::new();
         db.write(WriteBatch {
             series: vec![
                 (

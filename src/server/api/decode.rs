@@ -1,38 +1,51 @@
 use crate::model::{LabelSet, Sample};
 use thiserror::Error;
 
-pub const MAX_COMPRESSED: usize = 16 << 20;
-pub const MAX_DECOMPRESSED: usize = 32 << 20;
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DecodeError {
-    #[error("snappy: {0}")]
+    #[error("{0}")]
     Snappy(String),
-    #[error("decompressed body exceeds {MAX_DECOMPRESSED} bytes")]
-    TooLarge,
+
+    #[error(
+        "decompressed body is {decompressed_bytes} bytes, more than the limit of {max_decompressed_bytes} bytes"
+    )]
+    TooLarge {
+        decompressed_bytes: usize,
+        max_decompressed_bytes: usize,
+    },
+
     #[error("truncated message")]
     Truncated,
+
     #[error("malformed varint")]
     Varint,
+
     #[error("unexpected wire type {1} for field {0}")]
     WireType(u64, u8),
+
     #[error("invalid UTF-8 in label")]
     Utf8,
+
     #[error("empty label name")]
     EmptyLabelName,
+
     #[error("duplicate label name {0:?}")]
     DuplicateLabel(String),
+
     #[error("negative timestamp {0}")]
     NegativeTimestamp(i64),
 }
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
-pub fn decompress(body: &[u8]) -> Result<Vec<u8>> {
+pub fn decompress(body: &[u8], max_decompressed_bytes: usize) -> Result<Vec<u8>> {
     let len = snap::raw::decompress_len(body).map_err(|e| DecodeError::Snappy(e.to_string()))?;
 
-    if len > MAX_DECOMPRESSED {
-        return Err(DecodeError::TooLarge);
+    if len > max_decompressed_bytes {
+        return Err(DecodeError::TooLarge {
+            decompressed_bytes: len,
+            max_decompressed_bytes,
+        });
     }
 
     let mut out = vec![0; len];

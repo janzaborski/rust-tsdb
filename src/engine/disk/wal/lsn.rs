@@ -12,6 +12,29 @@ pub enum Durability {
     Written,
 }
 
+impl std::fmt::Display for Durability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Written => f.write_str("written"),
+        }
+    }
+}
+
+impl std::str::FromStr for Durability {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "written" => Ok(Self::Written),
+            _ => Err(format!(
+                "unknown durabilty: {s:?} (expected none or written)"
+            )),
+        }
+    }
+}
+
 /// The published `written` LSN, a count for group
 /// commit and the flusher's handle to wake it.
 #[derive(Default)]

@@ -15,7 +15,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 use tempfile::{NamedTempFile, TempDir};
 use tokio::{net::TcpStream, time};
-use tsdb::storage::wal::{
+use tsdb::engine::disk::wal::{
     RecordKind,
     record::RecordHeader,
     segment::{SegmentInfo, file_name, list},
@@ -46,7 +46,7 @@ impl Server {
                 &threshold.to_string(),
                 "--durability",
                 durability,
-                "--engine-metrics-interval-secs",
+                "--engine-metrics-interval",
                 "0",
             ])
             .env("RUST_LOG", "tsdb=info")
