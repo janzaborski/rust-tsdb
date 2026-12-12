@@ -59,7 +59,8 @@ fn check_remote_headers(headers: &HeaderMap) -> Result<(), (StatusCode, String)>
 }
 
 pub(super) async fn write(db: &Db, batch: WriteBatch) -> Response {
-    db.metrics.add(Metric::ClientSamples, batch.sample_count());
+    db.metrics()
+        .add(Metric::ClientSamples, batch.sample_count());
     match db.write(batch) {
         Ok(lsn) => {
             db.wait(lsn).await;

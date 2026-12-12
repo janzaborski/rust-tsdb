@@ -9,6 +9,7 @@ pub(crate) mod metrics;
 mod state;
 
 pub use config::{DEFAULT_DURABILITY, DEFAULT_MAX_BUFFER_SAMPLES, DbConfig, DbConfigBuilder};
+pub(crate) use db::DbShared;
 pub use db::{Db, SeriesResult, WriteBatch};
 pub use error::{DbError, QueryError, StorageError, WriteError};
 pub use memory::index::{Index, SharedIndex};

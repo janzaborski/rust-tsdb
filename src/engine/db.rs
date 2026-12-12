@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::engine::disk::segment::SegmentStore;
 use crate::engine::disk::wal::{AppendError, Durability, Lsn, ReplaySink, Wal, WalWriter};
+use crate::engine::metrics::Snapshot;
 use crate::engine::metrics::{EngineMetrics, Metric};
 use crate::engine::state::DbStateCell;
 use crate::engine::{
@@ -32,7 +33,7 @@ pub struct SeriesResult {
     pub samples: Vec<Sample>,
 }
 
-pub struct Db {
+pub(crate) struct DbShared {
     index: SharedIndex,
     generation: RwLock<u64>,
     disk: Mutex<SegmentStore>,
@@ -45,6 +46,10 @@ pub struct Db {
     max_buffer_samples: usize,
     db_state: DbStateCell,
     durability: Durability,
+}
+
+pub struct Db {
+    shared: Arc<DbShared>,
 }
 
 impl Db {
@@ -76,7 +81,7 @@ impl Db {
         let wal_writer = wal.writer();
         let index = SharedIndex::from(index);
 
-        let db = Self {
+        let db_shared = DbShared {
             index,
             generation: RwLock::new(1),
             buffered_samples,
@@ -92,14 +97,66 @@ impl Db {
         };
 
         if let Some(last) = replayed {
-            db.flush()?;
-            db.wal.remove_through(last)?;
+            db_shared.flush()?;
+            db_shared.wal.remove_through(last)?;
         }
 
-        Ok(db)
+        Ok(Self {
+            shared: Arc::new(db_shared),
+        })
     }
 
     pub fn write(&self, batch: WriteBatch) -> Result<Lsn, WriteError> {
+        self.shared.write(batch)
+    }
+
+    pub async fn wait(&self, lsn: Lsn) {
+        self.shared.wait(lsn).await;
+    }
+
+    pub fn query(
+        &self,
+        matchers: &[Matcher],
+        range: TimeRange,
+    ) -> Result<Vec<SeriesResult>, QueryError> {
+        self.shared.query(matchers, range)
+    }
+
+    pub fn flush(&self) -> Result<(), DbError> {
+        self.shared.flush()
+    }
+
+    pub fn shutdown(&self) -> Result<(), DbError> {
+        self.shared.shutdown()
+    }
+
+    pub fn db_state(&self) -> DbState {
+        self.shared.db_state()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.shared.is_running()
+    }
+
+    pub(crate) fn metrics(&self) -> &EngineMetrics {
+        &self.shared.metrics
+    }
+
+    pub(crate) fn metric_snapshot(&self) -> Snapshot {
+        self.shared.metric_snapshot()
+    }
+
+    pub(crate) fn catalog(&self, label: Option<&str>) -> Vec<String> {
+        self.shared.catalog(label)
+    }
+
+    pub(crate) fn series_labels(&self, matchers: &[Matcher]) -> Vec<Arc<LabelSet>> {
+        self.shared.series_labels(matchers)
+    }
+}
+
+impl DbShared {
+    fn write(&self, batch: WriteBatch) -> Result<Lsn, WriteError> {
         let started = Instant::now();
         self.metrics.add(Metric::Offered, batch.sample_count());
         let result = self.write_batch(batch);
@@ -181,7 +238,7 @@ impl Db {
         Ok(lsn)
     }
 
-    pub async fn wait(&self, lsn: Lsn) {
+    async fn wait(&self, lsn: Lsn) {
         if self.durability != Durability::None {
             let started = Instant::now();
             self.wal_writer.wait(lsn, self.durability).await;
@@ -190,12 +247,12 @@ impl Db {
         }
     }
 
-    pub fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         self.db_state().is_running()
     }
 
     /// Stops accepting writes and queries, then flushes everything buffered.
-    pub fn shutdown(&self) -> Result<(), DbError> {
+    fn shutdown(&self) -> Result<(), DbError> {
         let mut disk = self.disk.lock().unwrap();
         let state = self.db_state();
         if !state.is_running() {
@@ -205,7 +262,7 @@ impl Db {
         self.flush_locked(&mut disk)
     }
 
-    pub fn flush(&self) -> Result<(), DbError> {
+    fn flush(&self) -> Result<(), DbError> {
         self.flush_if_at_least(1)
     }
 
@@ -291,11 +348,11 @@ impl Db {
         self.wal_writer.metric_progress()
     }
 
-    pub(crate) fn catalog(&self, label: Option<&str>) -> Vec<String> {
+    fn catalog(&self, label: Option<&str>) -> Vec<String> {
         self.index.catalog(label)
     }
 
-    pub(crate) fn series_labels(&self, matchers: &[Matcher]) -> Vec<Arc<LabelSet>> {
+    fn series_labels(&self, matchers: &[Matcher]) -> Vec<Arc<LabelSet>> {
         self.index
             .series(matchers)
             .into_iter()
@@ -303,7 +360,7 @@ impl Db {
             .collect()
     }
 
-    pub fn query(
+    fn query(
         &self,
         matchers: &[Matcher],
         range: TimeRange,
@@ -361,7 +418,7 @@ impl Db {
         Ok(out)
     }
 
-    pub fn db_state(&self) -> DbState {
+    fn db_state(&self) -> DbState {
         self.db_state.load()
     }
 }
@@ -473,7 +530,8 @@ mod tests {
         })
         .unwrap();
         assert!(
-            db.index
+            db.shared
+                .index
                 .series(&[])
                 .iter()
                 .all(|series| series.lock().samples().is_empty())
@@ -605,7 +663,7 @@ mod tests {
 
         db.shutdown().unwrap();
         assert_eq!(db.db_state(), DbState::Stopped);
-        assert_eq!(db.buffered_samples.load(Ordering::Relaxed), 0);
+        assert_eq!(db.shared.buffered_samples.load(Ordering::Relaxed), 0);
         assert!(matches!(
             db.write(WriteBatch {
                 series: vec![(labels("a"), vec![Sample::new(2, 1.0)])],
@@ -730,19 +788,19 @@ mod tests {
             start.wait();
             for _ in 0..16 {
                 db.flush().unwrap();
-                let (active, flushing, _) = db.metric_buffer_counts();
+                let (active, flushing, _) = db.shared.metric_buffer_counts();
                 assert!(active <= 128);
                 assert!(flushing <= 128);
                 thread::yield_now();
             }
         });
 
-        let (active, flushing, _) = db.metric_buffer_counts();
-        assert_eq!(db.buffered_samples.load(Ordering::Relaxed), active);
+        let (active, flushing, _) = db.shared.metric_buffer_counts();
+        assert_eq!(db.shared.buffered_samples.load(Ordering::Relaxed), active);
         assert_eq!(flushing, 0);
         db.flush().unwrap();
-        assert_eq!(db.metric_buffer_counts(), (0, 0, 16));
-        assert_eq!(db.buffered_samples.load(Ordering::Relaxed), 0);
+        assert_eq!(db.shared.metric_buffer_counts(), (0, 0, 16));
+        assert_eq!(db.shared.buffered_samples.load(Ordering::Relaxed), 0);
         let series = db.query(&[], TimeRange::new(1, 64)).unwrap();
         assert_eq!(series.iter().map(|s| s.samples.len()).sum::<usize>(), 128);
     }

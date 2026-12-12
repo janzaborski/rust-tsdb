@@ -1,7 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::{Db, model::Sample};
+use crate::engine::DbShared;
+use crate::model::Sample;
 
 macro_rules! metrics {
     ($($variant:ident, $name:literal, $kind:literal, $help:literal;)*) => {
@@ -110,7 +111,7 @@ impl EngineMetrics {
 
 pub(crate) type Snapshot = [Option<f64>; METRICS.len()];
 
-impl Db {
+impl DbShared {
     pub(crate) fn metric_snapshot(&self) -> Snapshot {
         let metrics = &self.metrics;
         let mut snapshot = metrics

@@ -192,7 +192,6 @@ fn query_error(query_error: &QueryError) -> Response {
     error(query_error_status(query_error), query_error.to_string())
 }
 
-/// The one place that maps evaluation errors to HTTP status codes.
 fn query_executor_error(query_executor_error: &QueryExecutorError) -> Response {
     error(
         query_executor_error_status(query_executor_error),
