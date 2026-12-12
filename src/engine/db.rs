@@ -44,7 +44,7 @@ pub(crate) struct DbShared {
     active_samples: AtomicUsize,
     flushing_samples: AtomicUsize,
     pub(crate) metrics: Arc<EngineMetrics>,
-    buffer_flush_threshold: usize,
+    buffer_flush_threshold_samples: usize,
     db_state: DbStateCell,
     durability: Durability,
 }
@@ -59,7 +59,7 @@ impl Db {
         let DbConfig {
             data_dir,
             wal_config,
-            buffer_flush_threshold,
+            buffer_flush_threshold_samples,
             durability,
             segment_flush_interval,
         } = db_config;
@@ -91,7 +91,7 @@ impl Db {
             active_samples,
             flushing_samples: AtomicUsize::new(0),
             metrics,
-            buffer_flush_threshold: buffer_flush_threshold.get(),
+            buffer_flush_threshold_samples: buffer_flush_threshold_samples.get(),
             db_state: DbStateCell::new(DbState::Running),
             disk: Mutex::new(disk),
             wal,
@@ -349,7 +349,7 @@ impl DbShared {
         (
             self.active_samples.load(Ordering::Relaxed),
             self.flushing_samples.load(Ordering::Relaxed),
-            self.buffer_flush_threshold,
+            self.buffer_flush_threshold_samples,
         )
     }
 
@@ -432,7 +432,7 @@ impl DbShared {
     }
 
     pub(crate) fn buffer_is_full(&self) -> bool {
-        self.buffered_samples.load(Ordering::Relaxed) >= self.buffer_flush_threshold
+        self.buffered_samples.load(Ordering::Relaxed) >= self.buffer_flush_threshold_samples
     }
 }
 
@@ -471,7 +471,7 @@ impl TestDb {
 
         let dir = tempfile::tempdir().unwrap();
         let db_config = DbConfig::builder(dir.path())
-            .buffer_flush_threshold(std::num::NonZeroUsize::new(usize::MAX / 2).unwrap())
+            .buffer_flush_threshold_samples(std::num::NonZeroUsize::new(usize::MAX / 2).unwrap())
             .segment_flush_interval(Duration::ZERO)
             .build()
             .unwrap();
@@ -498,9 +498,11 @@ mod tests {
 
     use super::*;
 
-    fn db_config(path: &Path, buffer_flush_threshold: usize) -> DbConfig {
+    fn db_config(path: &Path, buffer_flush_threshold_samples: usize) -> DbConfig {
         DbConfig::builder(path)
-            .buffer_flush_threshold(std::num::NonZeroUsize::new(buffer_flush_threshold).unwrap())
+            .buffer_flush_threshold_samples(
+                std::num::NonZeroUsize::new(buffer_flush_threshold_samples).unwrap(),
+            )
             .build()
             .unwrap()
     }

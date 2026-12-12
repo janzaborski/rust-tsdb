@@ -5,7 +5,7 @@ A time series database written in rust as an engineering thesis.
 Example usage:
 
 ```sh
-cargo run -- --data-dir ./data --buffer-flush-threshold 10000
+cargo run -- --data-dir ./data --buffer-flush-threshold-samples 10000
 ```
 
 ## Configuration
@@ -21,7 +21,7 @@ The most commonly changed flags:
 | `--listen` | `127.0.0.1:9090` | Address and port to serve HTTP on |
 | `--data-dir` | `./data` | Directory for data segments |
 | `--wal-dir` | `<data-dir>/wal` | Directory for the write-ahead log |
-| `--buffer-flush-threshold` | `100000` | In-memory samples that trigger a flush to a data segment |
+| `--buffer-flush-threshold-samples` | `100000` | In-memory samples that trigger a flush to a data segment |
 | --segment-flush-interval | 10m | Longest time samples stay only in memory and the WAL; 0 flushes only when the buffer is full |
 | `--durability` | `none` | What a write waits for before it is acknowledged: `none` or `written` |
 | `--query-lookback` | `5m` | Maximum age of a sample for plain metric selectors |

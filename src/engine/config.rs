@@ -5,7 +5,8 @@ use std::time::Duration;
 use crate::engine::DbError;
 use crate::engine::disk::wal::{Durability, WalConfig};
 
-pub const DEFAULT_BUFFER_FLUSH_THRESHOLD: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
+pub const DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES: NonZeroUsize =
+    NonZeroUsize::new(100_000).unwrap();
 pub const DEFAULT_DURABILITY: Durability = Durability::None;
 pub const DEFAULT_SEGMENT_FLUSH_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 
@@ -13,7 +14,7 @@ pub const DEFAULT_SEGMENT_FLUSH_INTERVAL: Duration = Duration::from_secs(2 * 60 
 pub struct DbConfig {
     pub(crate) data_dir: PathBuf,
     pub(crate) wal_config: WalConfig,
-    pub(crate) buffer_flush_threshold: NonZeroUsize,
+    pub(crate) buffer_flush_threshold_samples: NonZeroUsize,
     pub(crate) durability: Durability,
     pub(crate) segment_flush_interval: Duration,
 }
@@ -31,7 +32,7 @@ impl DbConfig {
             db_config: Self {
                 wal_config: WalConfig::new(data_dir.join("wal")),
                 data_dir,
-                buffer_flush_threshold: DEFAULT_BUFFER_FLUSH_THRESHOLD,
+                buffer_flush_threshold_samples: DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES,
                 durability: DEFAULT_DURABILITY,
                 segment_flush_interval: DEFAULT_SEGMENT_FLUSH_INTERVAL,
             },
@@ -49,8 +50,11 @@ impl DbConfigBuilder {
         self
     }
 
-    pub fn buffer_flush_threshold(mut self, buffer_flush_threshold: NonZeroUsize) -> Self {
-        self.db_config.buffer_flush_threshold = buffer_flush_threshold;
+    pub fn buffer_flush_threshold_samples(
+        mut self,
+        buffer_flush_threshold_samples: NonZeroUsize,
+    ) -> Self {
+        self.db_config.buffer_flush_threshold_samples = buffer_flush_threshold_samples;
         self
     }
 

@@ -42,7 +42,7 @@ impl Server {
             .args(["--listen", "127.0.0.1:0", "--data-dir"])
             .arg(data)
             .args([
-                "--buffer-flush-threshold",
+                "--buffer-flush-threshold-samples",
                 &threshold.to_string(),
                 "--durability",
                 durability,

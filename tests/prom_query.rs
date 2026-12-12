@@ -14,9 +14,9 @@ use tsdb::{
     router,
 };
 
-fn db_config(path: &Path, buffer_flush_threshold: usize) -> DbConfig {
+fn db_config(path: &Path, buffer_flush_threshold_samples: usize) -> DbConfig {
     DbConfig::builder(path)
-        .buffer_flush_threshold(NonZeroUsize::new(buffer_flush_threshold).unwrap())
+        .buffer_flush_threshold_samples(NonZeroUsize::new(buffer_flush_threshold_samples).unwrap())
         .build()
         .unwrap()
 }
