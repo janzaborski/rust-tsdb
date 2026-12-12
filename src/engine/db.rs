@@ -7,9 +7,10 @@ use crate::engine::disk::segment::SegmentStore;
 use crate::engine::disk::wal::{AppendError, Durability, Lsn, ReplaySink, Wal, WalWriter};
 use crate::engine::metrics::Snapshot;
 use crate::engine::metrics::{EngineMetrics, Metric};
+use crate::engine::segment_flusher::SegmentFlusher;
 use crate::engine::state::DbStateCell;
 use crate::engine::{
-    DbConfig, DbError, DbState, Index, QueryError, Series, SharedIndex, WriteError,
+    DbConfig, DbError, DbState, Index, QueryError, Series, SharedIndex, StorageError, WriteError,
 };
 use crate::model::{LabelSet, Matcher, Sample, SeriesId, TimeRange};
 
@@ -50,6 +51,7 @@ pub(crate) struct DbShared {
 
 pub struct Db {
     shared: Arc<DbShared>,
+    segment_flusher: SegmentFlusher,
 }
 
 impl Db {
@@ -59,6 +61,7 @@ impl Db {
             wal_config,
             max_buffer_samples,
             durability,
+            segment_flush_interval,
         } = db_config;
         let metrics = Arc::new(EngineMetrics::default());
         let mut index = Index::new();
@@ -101,13 +104,23 @@ impl Db {
             db_shared.wal.remove_through(last)?;
         }
 
+        let shared = Arc::new(db_shared);
+
+        let segment_flusher = SegmentFlusher::spawn(Arc::clone(&shared), segment_flush_interval)
+            .map_err(StorageError::Io)?;
+
         Ok(Self {
-            shared: Arc::new(db_shared),
+            shared,
+            segment_flusher,
         })
     }
 
     pub fn write(&self, batch: WriteBatch) -> Result<Lsn, WriteError> {
-        self.shared.write(batch)
+        let lsn = self.shared.write(batch)?;
+        if self.shared.buffer_is_full() {
+            self.segment_flusher.wake();
+        }
+        Ok(lsn)
     }
 
     pub async fn wait(&self, lsn: Lsn) {
@@ -127,7 +140,9 @@ impl Db {
     }
 
     pub fn shutdown(&self) -> Result<(), DbError> {
-        self.shared.shutdown()
+        let result = self.shared.shutdown();
+        self.segment_flusher.stop();
+        result
     }
 
     pub fn db_state(&self) -> DbState {
@@ -229,12 +244,6 @@ impl DbShared {
         self.metrics.add(Metric::Duplicate, duplicate);
         self.metrics.add(Metric::OutOfOrder, out_of_order);
 
-        if self.buffered_samples.load(Ordering::Relaxed) >= self.max_buffer_samples
-            && let Err(flush_error) = self.flush_if_at_least(self.max_buffer_samples)
-        {
-            tracing::warn!(%flush_error, "flush triggered by a write failed");
-        }
-
         Ok(lsn)
     }
 
@@ -262,7 +271,7 @@ impl DbShared {
         self.flush_locked(&mut disk)
     }
 
-    fn flush(&self) -> Result<(), DbError> {
+    pub(crate) fn flush(&self) -> Result<(), DbError> {
         self.flush_if_at_least(1)
     }
 
@@ -421,6 +430,10 @@ impl DbShared {
     fn db_state(&self) -> DbState {
         self.db_state.load()
     }
+
+    pub(crate) fn buffer_is_full(&self) -> bool {
+        self.buffered_samples.load(Ordering::Relaxed) >= self.max_buffer_samples
+    }
 }
 
 struct Replay<'a> {
@@ -454,9 +467,12 @@ pub(crate) struct TestDb {
 #[cfg(test)]
 impl TestDb {
     pub(crate) fn new() -> Self {
+        use std::time::Duration;
+
         let dir = tempfile::tempdir().unwrap();
         let db_config = DbConfig::builder(dir.path())
             .max_buffer_samples(std::num::NonZeroUsize::new(usize::MAX / 2).unwrap())
+            .segment_flush_interval(Duration::ZERO)
             .build()
             .unwrap();
         let db = Db::open(db_config).unwrap();

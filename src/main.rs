@@ -11,7 +11,7 @@ use tsdb::engine::disk::wal::{
 use tsdb::{
     ApiConfig, DEFAULT_DURABILITY, DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
     DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,
-    DbConfig, ServerConfig, ServerRuntime,
+    DEFAULT_SEGMENT_FLUSH_INTERVAL, DbConfig, ServerConfig, ServerRuntime,
 };
 
 const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:9090";
@@ -35,6 +35,11 @@ struct Args {
     /// In-memory samples that trigger a flush to a data segment.
     #[arg(long, default_value_t = DEFAULT_MAX_BUFFER_SAMPLES)]
     max_buffer_samples: NonZeroUsize,
+
+    /// Longest time a sample stays only in memory and the WAL before it is flushed
+    /// to a data segment, e.g. 10m. Use 0 to flush only when the buffer is full.
+    #[arg(long, default_value_t = humantime::Duration::from(DEFAULT_SEGMENT_FLUSH_INTERVAL))]
+    segment_flush_interval: humantime::Duration,
 
     /// What a write waits for before it is acknowledged: none or written.
     #[arg(long, default_value_t = DEFAULT_DURABILITY)]
@@ -157,6 +162,7 @@ impl Args {
             .wal_config(self.wal_config()?)
             .max_buffer_samples(self.max_buffer_samples)
             .durability(self.durability)
+            .segment_flush_interval(self.segment_flush_interval.into())
             .build()?;
         Ok(db_config)
     }

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::engine::DbShared;
+use crate::engine::db::DbShared;
 use crate::model::Sample;
 
 macro_rules! metrics {

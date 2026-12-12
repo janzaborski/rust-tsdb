@@ -22,6 +22,7 @@ The most commonly changed flags:
 | `--data-dir` | `./data` | Directory for data segments |
 | `--wal-dir` | `<data-dir>/wal` | Directory for the write-ahead log |
 | `--max-buffer-samples` | `100000` | In-memory samples that trigger a flush to a data segment |
+| --segment-flush-interval | 10m | Longest time samples stay only in memory and the WAL; 0 flushes only when the buffer is full |
 | `--durability` | `none` | What a write waits for before it is acknowledged: `none` or `written` |
 | `--query-lookback` | `5m` | Maximum age of a sample for plain metric selectors |
 | `--engine-metrics-interval` | `10s` | Interval between stored engine snapshots; `0` disables them |
