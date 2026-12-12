@@ -1,5 +1,6 @@
 use super::ApiConfig;
 use super::status::{query_error_status, query_executor_error_status};
+use crate::query::QueryDeadline;
 use crate::server::query_executor::{QueryExecutor, QueryExecutorError};
 use crate::{
     Db, QueryError,
@@ -19,6 +20,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::{BTreeSet, HashMap},
+    io,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -143,7 +145,7 @@ async fn discover(
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     let result = query_executor
-        .run(move || {
+        .run(move |deadline| {
             let mut values = if selectors.is_empty() {
                 let mut values = db.catalog(name.as_deref());
                 values.sort_unstable();
@@ -166,11 +168,12 @@ async fn discover(
             if limit > 0 {
                 values.truncate(limit);
             }
-            values
+            success_body(&values, deadline)
         })
         .await;
     match result {
-        Ok(values) => Json(json!({"status":"success","data":values})).into_response(),
+        Ok(Some(body)) => json_response(body),
+        Ok(None) => timeout_error("query timed out".into()),
         Err(query_executor_error_value) => query_executor_error(&query_executor_error_value),
     }
 }
@@ -183,6 +186,16 @@ fn error(status: StatusCode, message: String) -> Response {
         StatusCode::SERVICE_UNAVAILABLE => "unavailable",
         _ => "internal",
     };
+    error_with_type(status, error_type, message)
+}
+
+/// Prometheus reports a timeout as 503 like other unavailability, but with its own
+/// `errorType`, so clients can tell "too slow" from "not serving".
+fn timeout_error(message: String) -> Response {
+    error_with_type(StatusCode::SERVICE_UNAVAILABLE, "timeout", message)
+}
+
+fn error_with_type(status: StatusCode, error_type: &str, message: String) -> Response {
     (
         status,
         Json(json!({"status":"error","errorType":error_type,"error":message})),
@@ -190,15 +203,77 @@ fn error(status: StatusCode, message: String) -> Response {
         .into_response()
 }
 
+#[derive(Serialize)]
+struct Success<'a, T> {
+    status: &'static str,
+    data: &'a T,
+}
+
+fn success_body(data: &impl Serialize, deadline: QueryDeadline) -> Option<Bytes> {
+    let mut writer = DeadlineWriter {
+        bytes: Vec::new(),
+        written_since_check: 0,
+        deadline,
+    };
+    match serde_json::to_writer(
+        &mut writer,
+        &Success {
+            status: "success",
+            data,
+        },
+    ) {
+        Ok(()) => Some(writer.bytes.into()),
+        Err(error) if error.io_error_kind() == Some(io::ErrorKind::TimedOut) => None,
+        Err(error) => unreachable!("serializing to memory only fails on the deadline: {error}"),
+    }
+}
+
+struct DeadlineWriter {
+    bytes: Vec<u8>,
+    written_since_check: usize,
+    deadline: QueryDeadline,
+}
+
+impl DeadlineWriter {
+    const CHECK_EVERY_BYTES: usize = 64 << 10;
+}
+
+impl io::Write for DeadlineWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.written_since_check += bytes.len();
+        if self.written_since_check >= Self::CHECK_EVERY_BYTES {
+            self.written_since_check = 0;
+            if self.deadline.is_exceeded() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_response(body: Bytes) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
 fn query_error(query_error: &QueryError) -> Response {
     error(query_error_status(query_error), query_error.to_string())
 }
 
 fn query_executor_error(query_executor_error: &QueryExecutorError) -> Response {
-    error(
-        query_executor_error_status(query_executor_error),
-        query_executor_error.to_string(),
-    )
+    match query_executor_error {
+        QueryExecutorError::TimedOut => timeout_error(query_executor_error.to_string()),
+        QueryExecutorError::ShutDown
+        | QueryExecutorError::Overloaded
+        | QueryExecutorError::Panicked => error(
+            query_executor_error_status(query_executor_error),
+            query_executor_error.to_string(),
+        ),
+    }
 }
 
 fn evaluate_error(evaluate_error: &EvaluateError) -> Response {
@@ -208,30 +283,9 @@ fn evaluate_error(evaluate_error: &EvaluateError) -> Response {
             error(StatusCode::UNPROCESSABLE_ENTITY, message.clone())
         }
         EvaluateError::Query(query_error_value) => query_error(query_error_value),
+        EvaluateError::TimedOut => timeout_error(evaluate_error.to_string()),
     }
 }
-
-#[derive(Serialize)]
-struct Success<'a, T> {
-    status: &'static str,
-    data: &'a T,
-}
-
-/// The body of a successful Prometheus API response. Called on the query runtime,
-/// so a large result is serialized there and the server runtime only sends bytes.
-fn success_body(data: &impl Serialize) -> Bytes {
-    serde_json::to_vec(&Success {
-        status: "success",
-        data,
-    })
-    .expect("serializing to a Vec only fails for non-string map keys")
-    .into()
-}
-
-fn json_response(body: Bytes) -> Response {
-    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
-}
-
 async fn run(
     db: Arc<Db>,
     query_executor: QueryExecutor,
@@ -275,9 +329,15 @@ async fn run(
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     match query_executor
-        .run(move || {
-            query::evaluate(&db, expr, start, end, step, instant, lookback_ms)
-                .map(|data| success_body(&data))
+        .run(move |deadline| {
+            let evaluation_range = query::EvaluationRange {
+                start,
+                end,
+                step,
+                instant,
+            };
+            query::evaluate(&db, expr, evaluation_range, lookback_ms, deadline)
+                .and_then(|data| success_body(&data, deadline).ok_or(EvaluateError::TimedOut))
         })
         .await
     {

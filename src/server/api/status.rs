@@ -39,9 +39,9 @@ pub(super) fn decode_error_status(decode_error: &DecodeError) -> StatusCode {
 
 pub(super) fn query_executor_error_status(query_executor_error: &QueryExecutorError) -> StatusCode {
     match query_executor_error {
-        QueryExecutorError::ShutDown | QueryExecutorError::Overloaded => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        QueryExecutorError::ShutDown
+        | QueryExecutorError::Overloaded
+        | QueryExecutorError::TimedOut => StatusCode::SERVICE_UNAVAILABLE,
         QueryExecutorError::Panicked => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

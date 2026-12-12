@@ -3,6 +3,7 @@ use crate::{
     model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange},
 };
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum Expr {
@@ -354,17 +355,49 @@ pub enum EvaluateError {
 
     #[error(transparent)]
     Query(#[from] QueryError),
+
+    /// The query ran past its deadline and stopped.
+    #[error("query timed out")]
+    TimedOut,
 }
 
-pub fn evaluate(
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueryDeadline(Instant);
+
+impl QueryDeadline {
+    pub(crate) fn after(timeout: Duration) -> Self {
+        Self(Instant::now() + timeout)
+    }
+    pub(crate) fn instant(self) -> Instant {
+        self.0
+    }
+    pub(crate) fn is_exceeded(self) -> bool {
+        Instant::now() >= self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvaluationRange {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) step: u64,
+    pub(crate) instant: bool,
+}
+
+pub(crate) fn evaluate(
     db: &Db,
     expr: Expr,
-    start: u64,
-    end: u64,
-    step: u64,
-    instant: bool,
+    evaluation_range: EvaluationRange,
     lookback_ms: u64,
+    deadline: QueryDeadline,
 ) -> Result<Value, EvaluateError> {
+    let EvaluationRange {
+        start,
+        end,
+        step,
+        instant,
+    } = evaluation_range;
+
     if start > end || step == 0 {
         return Err(EvaluateError::Invalid("invalid time range or step".into()));
     }
@@ -404,6 +437,10 @@ pub fn evaluate(
             )?;
             let mut points = 0;
             for s in series {
+                if deadline.is_exceeded() {
+                    return Err(EvaluateError::TimedOut);
+                }
+
                 if !selector.matches(&s.labels) {
                     continue;
                 }

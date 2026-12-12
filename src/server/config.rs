@@ -6,6 +6,7 @@ use crate::server::engine_metrics::DEFAULT_ENGINE_METRICS_INTERVAL;
 use crate::server::query_executor::default_query_threads;
 
 pub const DEFAULT_MAX_QUEUED_QUERIES: usize = 64;
+pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -14,6 +15,7 @@ pub struct ServerConfig {
     pub(crate) query_threads: NonZeroUsize,
     pub(crate) engine_metrics_interval: Duration,
     pub(crate) max_queued_queries: usize,
+    pub(crate) query_timeout: Duration,
 }
 
 #[must_use]
@@ -30,6 +32,7 @@ impl ServerConfig {
                 query_threads: default_query_threads(),
                 engine_metrics_interval: DEFAULT_ENGINE_METRICS_INTERVAL,
                 max_queued_queries: DEFAULT_MAX_QUEUED_QUERIES,
+                query_timeout: DEFAULT_QUERY_TIMEOUT,
             },
         }
     }
@@ -57,6 +60,11 @@ impl ServerConfigBuilder {
 
     pub fn max_queued_queries(mut self, max_queued_queries: usize) -> Self {
         self.server_config.max_queued_queries = max_queued_queries;
+        self
+    }
+
+    pub fn query_timeout(mut self, query_timeout: Duration) -> Self {
+        self.server_config.query_timeout = query_timeout;
         self
     }
 
