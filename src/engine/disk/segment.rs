@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::metrics::{EngineMetrics, Metric};
+use crate::engine::metrics::{EngineMetrics, Metric};
+use crate::engine::{Index, Series, StorageError};
 use crate::model::{LabelSet, Sample, SeriesId, TimeRange};
-use crate::storage::{Index, Series, StorageError};
 
 const MAGIC: &[u8; 8] = b"MiNItsDB";
 
@@ -37,14 +37,7 @@ pub struct SegmentStore {
 }
 
 impl SegmentStore {
-    pub fn open(
-        dir: &Path,
-        index: &mut Index,
-    ) -> Result<(Self, HashMap<SeriesId, u64>), StorageError> {
-        Self::open_with_metrics(dir, index, Arc::default())
-    }
-
-    pub(crate) fn open_with_metrics(
+    pub(crate) fn open(
         dir: &Path,
         index: &mut Index,
         metrics: Arc<EngineMetrics>,

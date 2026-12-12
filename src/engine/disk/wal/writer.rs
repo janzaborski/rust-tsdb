@@ -1,6 +1,6 @@
 use super::Shared;
 use super::codec::{LabelSetEncoding, RecordEncoder};
-use super::error::WalError;
+use super::error::AppendError;
 use super::lsn::{Durability, Lsn};
 use super::record::MAX_RECORD_BYTES;
 use crate::model::{LabelSet, Sample, SeriesId};
@@ -26,7 +26,7 @@ impl WalWriter {
         Self { shared }
     }
 
-    pub fn append<'a, 'b, L, S, M>(&self, series: S, samples: M) -> Result<Lsn, WalError>
+    pub fn append<'a, 'b, L, S, M>(&self, series: S, samples: M) -> Result<Lsn, AppendError>
     where
         L: LabelSetEncoding + 'a,
         S: IntoIterator<Item = (SeriesId, &'a L)>,
@@ -42,7 +42,7 @@ impl WalWriter {
         })
     }
 
-    pub fn append_samples<'b, M>(&self, samples: M) -> Result<Lsn, WalError>
+    pub fn append_samples<'b, M>(&self, samples: M) -> Result<Lsn, AppendError>
     where
         M: IntoIterator<Item = (SeriesId, &'b [Sample])>,
     {
@@ -73,16 +73,16 @@ impl WalWriter {
         )
     }
 
-    fn append_with(&self, fill: impl FnOnce(&mut RecordEncoder<'_>)) -> Result<Lsn, WalError> {
+    fn append_with(&self, fill: impl FnOnce(&mut RecordEncoder<'_>)) -> Result<Lsn, AppendError> {
         SCRATCH.with_borrow_mut(|buf| {
             let mut enc = RecordEncoder::new(buf);
             fill(&mut enc);
             let (empty, payload_len) = enc.finish();
 
             let result = if empty {
-                Ok(self.shared.buffer.end()) // nothing to log
+                Ok(self.shared.buffer.end())
             } else if payload_len > MAX_RECORD_BYTES as usize {
-                Err(WalError::RecordTooLarge(payload_len))
+                Err(AppendError::RecordTooLarge(payload_len))
             } else {
                 self.shared.buffer.append(buf).map(|a| {
                     if a.crossed_threshold {
