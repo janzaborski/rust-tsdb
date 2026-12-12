@@ -105,7 +105,7 @@ impl Sampler {
 pub async fn run_engine_metrics(
     db: Arc<Db>,
     interval: Duration,
-    shutdown_token: tokio_util::sync::CancellationToken,
+    shutdown_token: CancellationToken,
 ) {
     if interval.is_zero() {
         return;

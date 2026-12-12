@@ -15,9 +15,9 @@ use axum::{
     routing::{get, post},
 };
 
+use crate::engine::Db;
 use crate::server::engine_metrics::render_engine_metrics;
 use crate::server::query_executor::QueryExecutor;
-use crate::{engine::Db, server::query_executor};
 pub use config::{
     ApiConfig, ApiConfigBuilder, DEFAULT_MAX_DECOMPRESSED_BODY_BYTES,
     DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,

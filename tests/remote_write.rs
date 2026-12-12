@@ -8,8 +8,9 @@ use axum::{
 use serde_json::{Value, json};
 use snap::raw::Encoder;
 use tempfile::TempDir;
+use tokio::runtime::Handle;
 use tower::ServiceExt;
-use tsdb::{ApiConfig, Db, DbConfig, router};
+use tsdb::{ApiConfig, Db, DbConfig, QueryExecutor, router};
 
 const WRITE_REQUEST: &str = "application/x-protobuf; proto=prometheus.WriteRequest";
 type Labels<'a> = &'a [(&'a str, &'a [u8])];
@@ -78,7 +79,14 @@ async fn write(
 fn app() -> (TempDir, Router) {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(DbConfig::new(dir.path())).unwrap();
-    (dir, router(Arc::new(db), ApiConfig::new()))
+    (
+        dir,
+        router(
+            Arc::new(db),
+            ApiConfig::new(),
+            QueryExecutor::new(Handle::current()),
+        ),
+    )
 }
 
 async fn read(app: &Router) -> Value {

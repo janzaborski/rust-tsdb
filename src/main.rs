@@ -1,11 +1,8 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 use tsdb::engine::disk::wal::{
     DEFAULT_BUFFER_CAPACITY, DEFAULT_FLUSH_INTERVAL, DEFAULT_FLUSH_THRESHOLD,
     DEFAULT_GROUP_COMMIT_BYTES, DEFAULT_GROUP_COMMIT_DELAY, DEFAULT_SEGMENT_MAX_BYTES,
@@ -14,7 +11,7 @@ use tsdb::engine::disk::wal::{
 use tsdb::{
     ApiConfig, DEFAULT_DURABILITY, DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
     DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,
-    Db, DbConfig, QueryExecutor, router, run_engine_metrics,
+    DbConfig, ServerConfig, ServerRuntime,
 };
 
 const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:9090";
@@ -55,6 +52,10 @@ struct Args {
     /// Interval between stored engine snapshots, e.g. 10s. Use 0 to keep only live scrapes.
     #[arg(long, default_value_t = humantime::Duration::from(DEFAULT_ENGINE_METRICS_INTERVAL))]
     engine_metrics_interval: humantime::Duration,
+
+    /// Worker threads that run queries. Defaults to half the CPUs, at least one.
+    #[arg(long)]
+    query_threads: Option<NonZeroUsize>,
 
     /// Largest request body accepted on any endpoint, as received
     /// (still compressed for remote write). Larger requests get 413.
@@ -169,6 +170,16 @@ impl Args {
             .max_decompressed_body_bytes(self.max_decompressed_body_bytes)
             .build()
     }
+
+    fn server_config(&self) -> ServerConfig {
+        let mut server_config_builder = ServerConfig::builder(&self.listen)
+            .api_config(self.api_config())
+            .engine_metrics_interval(self.engine_metrics_interval.into());
+        if let Some(query_threads) = self.query_threads {
+            server_config_builder = server_config_builder.query_threads(query_threads);
+        }
+        server_config_builder.build()
+    }
 }
 
 #[tokio::main]
@@ -176,42 +187,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
 
-    let db = Arc::new(Db::open(args.db_config()?)?);
-    let query_executor = QueryExecutor::new(tokio::runtime::Handle::current());
-
-    let app = router(Arc::clone(&db), args.api_config(), query_executor);
-
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
-    tracing::info!("listening on {}", listener.local_addr()?);
-
-    let shutdown_token = CancellationToken::new();
-    let background_tasks = TaskTracker::new();
-
-    background_tasks.spawn({
-        let shutdown_token = shutdown_token.clone();
-        async move {
-            tokio::select! {
-                _ = shutdown_signal() => shutdown_token.cancel(),
-                _ = shutdown_token.cancelled() => {}
-            }
-        }
-    });
-
-    background_tasks.spawn(run_engine_metrics(
-        Arc::clone(&db),
-        args.engine_metrics_interval.into(),
-        shutdown_token.clone(),
-    ));
-
-    let served = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
-        .await;
-
-    shutdown_token.cancel();
-    background_tasks.close();
-    background_tasks.wait().await;
-    served?;
-    db.shutdown()?;
+    let server_runtime = ServerRuntime::start(args.db_config()?, args.server_config()).await?;
+    server_runtime.run_until_shutdown(shutdown_signal()).await?;
     Ok(())
 }
 

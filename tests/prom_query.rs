@@ -6,9 +6,10 @@ use serde_json::{Value, json};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::runtime::Handle;
 use tower::ServiceExt;
 use tsdb::{
-    ApiConfig, Db, DbConfig, WriteBatch,
+    ApiConfig, Db, DbConfig, QueryExecutor, WriteBatch,
     model::{LabelSet, Sample},
     router,
 };
@@ -31,7 +32,11 @@ async fn queries_merge_disk_and_memory_and_survive_restart() {
         })
         .unwrap();
     }
-    let app = router(db.clone(), ApiConfig::new());
+    let app = router(
+        db.clone(),
+        ApiConfig::new(),
+        QueryExecutor::new(Handle::current()),
+    );
     let response = app
         .clone()
         .oneshot(
@@ -68,6 +73,7 @@ async fn queries_merge_disk_and_memory_and_survive_restart() {
     let app = router(
         Arc::new(Db::open(db_config(dir.path(), 2)).unwrap()),
         ApiConfig::new(),
+        QueryExecutor::new(Handle::current()),
     );
     let response = app
         .oneshot(
@@ -122,6 +128,7 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
     let short = router(
         db.clone(),
         ApiConfig::builder().query_lookback_ms(500).build(),
+        QueryExecutor::new(Handle::current()),
     );
     for (uri, form, expected) in [
         (
@@ -149,6 +156,7 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
     let exact = router(
         db.clone(),
         ApiConfig::builder().query_lookback_ms(0).build(),
+        QueryExecutor::new(Handle::current()),
     );
     let (_, body) = request_json(
         &exact,
@@ -158,7 +166,7 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
     .await;
     assert_eq!(body["data"]["result"][0]["values"], json!([[1.0, "4"]]));
 
-    let default = router(db, ApiConfig::new());
+    let default = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
     let (_, body) = request_json(&default, "/api/v1/query?query=cpu&time=301", None).await;
     assert_eq!(body["data"]["result"][0]["value"], json!([301.0, "4"]));
 }
@@ -167,7 +175,11 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
 async fn discovers_metrics_and_labels_from_the_catalog_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Db::open(db_config(dir.path(), 100)).unwrap());
-    let app = router(db.clone(), ApiConfig::new());
+    let app = router(
+        db.clone(),
+        ApiConfig::new(),
+        QueryExecutor::new(Handle::current()),
+    );
     let metrics = "/api/v1/label/__name__/values";
     let (status, body) = request_json(&app, metrics, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -196,6 +208,7 @@ async fn discovers_metrics_and_labels_from_the_catalog_after_restart() {
     let app = router(
         Arc::new(Db::open(db_config(dir.path(), 100)).unwrap()),
         ApiConfig::new(),
+        QueryExecutor::new(Handle::current()),
     );
     for (uri, form, expected) in [
         (metrics, None, json!(["cpu", "memory"])),
@@ -250,6 +263,7 @@ async fn health_scalar_empty_and_errors() {
     let app = router(
         Arc::new(Db::open(db_config(dir.path(), usize::MAX / 2)).unwrap()),
         ApiConfig::new(),
+        QueryExecutor::new(Handle::current()),
     );
     for (uri, status, kind) in [
         ("/api/v1/query?query=1%2B1&time=1", 200, "scalar"),
@@ -330,7 +344,7 @@ async fn range_query_rejects_more_than_one_million_result_points() {
             .collect(),
     })
     .unwrap();
-    let app = router(db, ApiConfig::new());
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
 
     // Each of 100 series contributes 10,001 points within the default lookback.
     let (status, body) = request_json(
@@ -377,7 +391,7 @@ async fn range_aggregations_use_the_same_window_across_disk_and_memory() {
         series: vec![series("a", &[(3000, 2.0)]), series("b", &[(3000, 6.0)])],
     })
     .unwrap();
-    let app = router(db, ApiConfig::new());
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
     for (function, a, b, next_a, next_b) in [
         ("avg", "3", "7", "2", "6"),
         ("min", "2", "6", "2", "6"),

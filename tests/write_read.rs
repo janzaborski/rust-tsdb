@@ -4,9 +4,10 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
+use tokio::runtime::Handle;
 use tower::ServiceExt;
 use tsdb::{
-    ApiConfig, Db, DbConfig, WriteBatch,
+    ApiConfig, Db, DbConfig, QueryExecutor, WriteBatch,
     model::{LabelSet, Sample},
     router,
 };
@@ -24,7 +25,7 @@ fn temp_db() -> (Arc<Db>, tempfile::TempDir) {
 #[tokio::test]
 async fn write_then_read_roundtrips() {
     let (db, _dir) = temp_db();
-    let app = router(db, ApiConfig::new());
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
 
     let write_body = json!([{
         "labels": {"__name__": "cpu_usage", "host": "abc"},
@@ -77,7 +78,7 @@ async fn write_then_read_roundtrips() {
 #[tokio::test]
 async fn empty_series_writes_do_not_break_reads_or_change_existing_samples() {
     let (db, _dir) = temp_db();
-    let app = router(db, ApiConfig::new());
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
 
     for body in [
         json!([
@@ -122,7 +123,7 @@ async fn empty_series_writes_do_not_break_reads_or_change_existing_samples() {
 #[tokio::test]
 async fn read_rejects_malformed_and_reversed_time_ranges() {
     let (db, _dir) = temp_db();
-    let app = router(db, ApiConfig::new());
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
     for query in [
         "start=oops",
         "end=bad",
@@ -168,7 +169,7 @@ async fn read_preserves_default_and_inclusive_time_bounds() {
         )],
     })
     .unwrap();
-    let app = router(db, ApiConfig::new());
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
 
     for (uri, expected_count) in [
         ("/debug/read", 3),
@@ -203,7 +204,7 @@ async fn read_preserves_default_and_inclusive_time_bounds() {
 #[tokio::test]
 async fn writes_discard_old_and_duplicate_samples_and_still_return_success() {
     let (db, _dir) = temp_db();
-    let app = router(db, ApiConfig::new());
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
     for samples in [
         json!([{"t": 200, "v": 2}, {"t": 100, "v": 1}, {"t": 200, "v": 9}, {"t": 300, "v": 3}]),
         json!([{"t": 100, "v": 9}, {"t": 300, "v": 9}]),

@@ -7,8 +7,10 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use serde_json::Value;
+use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
-use tsdb::{ApiConfig, Db, DbConfig, router, run_engine_metrics};
+use tsdb::{ApiConfig, Db, DbConfig, QueryExecutor, router, run_engine_metrics};
 
 fn db_config(path: &Path, max_buffer_samples: usize) -> DbConfig {
     DbConfig::builder(path)
@@ -59,7 +61,11 @@ async fn submit(app: &Router, name: &str, timestamps: &[u64]) -> StatusCode {
 async fn scrape_observes_ordinary_writes_and_failed_readiness_without_sampling() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Db::open(db_config(dir.path(), 2)).unwrap());
-    let app = router(Arc::clone(&db), ApiConfig::new());
+    let app = router(
+        Arc::clone(&db),
+        ApiConfig::new(),
+        QueryExecutor::new(Handle::current()),
+    );
     // The reserved prefix is a convention. Ingestion treats all names alike.
     assert_eq!(
         submit(&app, "tsdb_engine_example", &[10, 10, 9]).await,
@@ -125,12 +131,16 @@ async fn scrape_observes_ordinary_writes_and_failed_readiness_without_sampling()
 async fn sampler_writes_queryable_history_that_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Db::open(db_config(dir.path(), 1000)).unwrap());
-    let app = router(Arc::clone(&db), ApiConfig::new());
-    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let app = router(
+        Arc::clone(&db),
+        ApiConfig::new(),
+        QueryExecutor::new(Handle::current()),
+    );
+    let shutdown_token = CancellationToken::new();
     let sampler = tokio::spawn(run_engine_metrics(
         Arc::clone(&db),
         Duration::from_millis(20),
-        shutdown,
+        shutdown_token.clone(),
     ));
     let client_query = "/api/v1/query?query=tsdb_engine_http_samples_submitted_per_second";
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -145,7 +155,7 @@ async fn sampler_writes_queryable_history_that_survives_reopen() {
     })
     .await
     .expect("sampler should record a rate");
-    stop.send(()).unwrap();
+    shutdown_token.cancel();
     sampler.await.unwrap();
     let (_, scrape) = get(&app, "/metrics").await;
     assert!(metric(&scrape, "samples_accepted_total") > 0.0);
@@ -157,6 +167,7 @@ async fn sampler_writes_queryable_history_that_survives_reopen() {
     let app = router(
         Arc::new(Db::open(db_config(dir.path(), 1000)).unwrap()),
         ApiConfig::new(),
+        QueryExecutor::new(Handle::current()),
     );
     let (status, catalog) = get(&app, "/api/v1/label/__name__/values").await;
     assert_eq!(status, StatusCode::OK);
