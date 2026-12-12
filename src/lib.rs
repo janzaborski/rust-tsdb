@@ -4,8 +4,9 @@ mod query;
 mod server;
 
 pub use engine::{
-    DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES, DEFAULT_DURABILITY, DEFAULT_SEGMENT_FLUSH_INTERVAL, Db,
-    DbConfig, DbConfigBuilder, DbError, DbState, QueryError, SeriesResult, WriteBatch, WriteError,
+    DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES, DEFAULT_DURABILITY, DEFAULT_MAX_BUFFER_SAMPLES,
+    DEFAULT_SEGMENT_FLUSH_INTERVAL, Db, DbConfig, DbConfigBuilder, DbError, DbState, QueryError,
+    SeriesResult, WriteBatch, WriteError,
 };
 pub use server::api::{
     ApiConfig, ApiConfigBuilder, DEFAULT_MAX_DECOMPRESSED_BODY_BYTES,

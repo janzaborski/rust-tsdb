@@ -47,6 +47,7 @@ pub(crate) struct DbShared {
     buffer_flush_threshold_samples: usize,
     db_state: DbStateCell,
     durability: Durability,
+    max_buffer_samples: usize,
 }
 
 pub struct Db {
@@ -62,6 +63,7 @@ impl Db {
             buffer_flush_threshold_samples,
             durability,
             segment_flush_interval,
+            max_buffer_samples,
         } = db_config;
         let metrics = Arc::new(EngineMetrics::default());
         let mut index = Index::new();
@@ -97,6 +99,7 @@ impl Db {
             wal,
             wal_writer,
             durability,
+            max_buffer_samples: max_buffer_samples.get(),
         };
 
         if let Some(last) = replayed {
@@ -116,11 +119,11 @@ impl Db {
     }
 
     pub fn write(&self, batch: WriteBatch) -> Result<Lsn, WriteError> {
-        let lsn = self.shared.write(batch)?;
+        let result = self.shared.write(batch);
         if self.shared.buffer_is_full() {
             self.segment_flusher.wake();
         }
-        Ok(lsn)
+        result
     }
 
     pub async fn wait(&self, lsn: Lsn) {
@@ -189,6 +192,14 @@ impl DbShared {
         let db_state = self.db_state();
         if db_state != DbState::Running {
             return Err(WriteError::Unavailable(db_state));
+        }
+
+        let buffered_samples = self.buffered_samples.load(Ordering::Relaxed);
+        if buffered_samples >= self.max_buffer_samples {
+            return Err(WriteError::Overloaded {
+                buffered_samples,
+                max_buffer_samples: self.max_buffer_samples,
+            });
         }
 
         let mut new_series: Vec<Arc<Series>> = Vec::new();
@@ -345,11 +356,12 @@ impl DbShared {
         self.index.metric_counts()
     }
 
-    pub(crate) fn metric_buffer_counts(&self) -> (usize, usize, usize) {
+    pub(crate) fn metric_buffer_counts(&self) -> (usize, usize, usize, usize) {
         (
             self.active_samples.load(Ordering::Relaxed),
             self.flushing_samples.load(Ordering::Relaxed),
             self.buffer_flush_threshold_samples,
+            self.max_buffer_samples,
         )
     }
 

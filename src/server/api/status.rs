@@ -9,7 +9,9 @@ use crate::server::query_executor::QueryExecutorError;
 pub(super) fn write_error_status(write_error: &WriteError) -> StatusCode {
     match write_error {
         WriteError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-        WriteError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        WriteError::Unavailable(_) | WriteError::Overloaded { .. } => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     }
 }
 

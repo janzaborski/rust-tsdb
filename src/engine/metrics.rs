@@ -33,7 +33,8 @@ metrics! {
     Buffered, "buffered_samples", "gauge", "Samples in active RAM buffers.";
     Flushing, "flushing_samples", "gauge", "Detached samples being written to a data segment.";
     Threshold, "buffer_flush_threshold_samples", "gauge", "Sample count that triggers a flush for persistent storage.";
-    Occupancy, "buffer_occupancy_ratio", "gauge", "Active RAM samples divided by the configured flush threshold.";
+    MaxBuffer, "max_buffer_samples", "gauge", "Active sample count above which writes are refused.";
+    Occupancy, "buffer_occupancy_ratio", "gauge", "Active RAM samples (including those being flushed) divided by the configured flush threshold.";
     BufferBytes, "buffered_sample_payload_bytes", "gauge", "Active sample count times the in-memory sample size.";
     Series, "indexed_series", "gauge", "Series registered in the index.";
     Names, "indexed_metric_names", "gauge", "Distinct metric names registered in the index.";
@@ -121,11 +122,12 @@ impl DbShared {
         let (series, names) = self.metric_index_counts();
         snapshot[Series as usize] = Some(series as f64);
         snapshot[Names as usize] = Some(names as f64);
-        let (buffered, flushing, threshold) = self.metric_buffer_counts();
+        let (buffered, flushing, threshold, max_buffer) = self.metric_buffer_counts();
         snapshot[Buffered as usize] = Some(buffered as f64);
         snapshot[Flushing as usize] = Some(flushing as f64);
         snapshot[Threshold as usize] = Some(threshold as f64);
-        snapshot[Occupancy as usize] = Some(buffered as f64 / threshold as f64);
+        snapshot[MaxBuffer as usize] = Some(max_buffer as f64);
+        snapshot[Occupancy as usize] = Some((buffered + flushing) as f64 / max_buffer as f64);
         snapshot[BufferBytes as usize] = Some(buffered as f64 * size_of::<Sample>() as f64);
         let (queued, appended, written, waiters) = self.metric_wal_progress();
         snapshot[WalQueue as usize] = Some(queued as f64);

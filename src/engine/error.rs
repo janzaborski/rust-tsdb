@@ -27,6 +27,12 @@ pub enum WriteError {
 
     #[error("write too large: {0} bytes")]
     TooLarge(usize),
+
+    #[error("buffer is full ({buffered_samples} of {max_buffer_samples} samples), retry later")]
+    Overloaded {
+        buffered_samples: usize,
+        max_buffer_samples: usize,
+    },
 }
 
 /// Errors from `Db::query`.

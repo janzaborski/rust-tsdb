@@ -10,8 +10,8 @@ mod segment_flusher;
 mod state;
 
 pub use config::{
-    DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES, DEFAULT_DURABILITY, DEFAULT_SEGMENT_FLUSH_INTERVAL,
-    DbConfig, DbConfigBuilder,
+    DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES, DEFAULT_DURABILITY, DEFAULT_MAX_BUFFER_SAMPLES,
+    DEFAULT_SEGMENT_FLUSH_INTERVAL, DbConfig, DbConfigBuilder,
 };
 
 pub use db::{Db, SeriesResult, WriteBatch};

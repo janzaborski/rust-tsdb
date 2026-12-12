@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::{
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 
@@ -11,7 +11,9 @@ use super::ApiConfig;
 use super::decode;
 use super::status::{decode_error_status, write_error_status};
 use crate::engine::metrics::Metric;
-use crate::engine::{Db, WriteBatch};
+use crate::engine::{Db, WriteBatch, WriteError};
+
+const OVERLOADED_RETRY_AFTER_SECONDS: u64 = 1;
 
 pub(super) async fn remote_write(
     State(db): State<Arc<Db>>,
@@ -66,6 +68,16 @@ pub(super) async fn write(db: &Db, batch: WriteBatch) -> Response {
             db.wait(lsn).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (write_error_status(&e), e.to_string()).into_response(),
+        Err(write_error) => {
+            let mut response =
+                (write_error_status(&write_error), write_error.to_string()).into_response();
+            if matches!(write_error, WriteError::Overloaded { .. }) {
+                response.headers_mut().insert(
+                    header::RETRY_AFTER,
+                    HeaderValue::from(OVERLOADED_RETRY_AFTER_SECONDS),
+                );
+            }
+            response
+        }
     }
 }

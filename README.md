@@ -24,6 +24,7 @@ The most commonly changed flags:
 | `--buffer-flush-threshold-samples` | `100000` | In-memory samples that trigger a flush to a data segment |
 | --segment-flush-interval | 10m | Longest time samples stay only in memory and the WAL; 0 flushes only when the buffer is full |
 | `--durability` | `none` | What a write waits for before it is acknowledged: `none` or `written` |
+| --max-buffer-samples | 400000 | Buffered samples above which writes get 503 with Retry-After until a flush catches up |
 | `--query-lookback` | `5m` | Maximum age of a sample for plain metric selectors |
 | `--engine-metrics-interval` | `10s` | Interval between stored engine snapshots; `0` disables them |
 | `--query-threads` | half the CPUs, at least 1 | Worker threads that run queries, separate from those serving HTTP |

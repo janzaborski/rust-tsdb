@@ -10,9 +10,9 @@ use tsdb::engine::disk::wal::{
 };
 use tsdb::{
     ApiConfig, DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES, DEFAULT_DURABILITY,
-    DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_DECOMPRESSED_BODY_BYTES,
-    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS, DEFAULT_SEGMENT_FLUSH_INTERVAL,
-    DbConfig, ServerConfig, ServerRuntime,
+    DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
+    DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,
+    DEFAULT_SEGMENT_FLUSH_INTERVAL, DbConfig, ServerConfig, ServerRuntime,
 };
 
 const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:9090";
@@ -45,6 +45,11 @@ struct Args {
     /// What a write waits for before it is acknowledged: none or written.
     #[arg(long, default_value_t = DEFAULT_DURABILITY)]
     durability: Durability,
+
+    /// Buffered samples above which writes are refused with 503 until a flush
+    /// catches up. Must not be below --buffer-flush-threshold-samples.
+    #[arg(long, default_value_t = DEFAULT_MAX_BUFFER_SAMPLES)]
+    max_buffer_samples: NonZeroUsize,
 
     /// Maximum age of a sample for plain metric selectors, e.g. 5m or 30s.
     /// Use 0 for exact timestamps.
@@ -164,6 +169,7 @@ impl Args {
             .buffer_flush_threshold_samples(self.buffer_flush_threshold_samples)
             .durability(self.durability)
             .segment_flush_interval(self.segment_flush_interval.into())
+            .max_buffer_samples(self.max_buffer_samples)
             .build()?;
         Ok(db_config)
     }
