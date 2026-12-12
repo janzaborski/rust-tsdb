@@ -9,7 +9,7 @@ use tsdb::engine::disk::wal::{
     DEFAULT_SYNC_INTERVAL, DEFAULT_USE_WRITEBACK, Durability, GroupCommit, WalConfig,
 };
 use tsdb::{
-    ApiConfig, DEFAULT_DURABILITY, DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
+    ApiConfig, DEFAULT_BUFFER_FLUSH_THRESHOLD, DEFAULT_DURABILITY, DEFAULT_ENGINE_METRICS_INTERVAL,
     DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,
     DEFAULT_SEGMENT_FLUSH_INTERVAL, DbConfig, ServerConfig, ServerRuntime,
 };
@@ -33,8 +33,8 @@ struct Args {
     wal_dir: Option<PathBuf>,
 
     /// In-memory samples that trigger a flush to a data segment.
-    #[arg(long, default_value_t = DEFAULT_MAX_BUFFER_SAMPLES)]
-    max_buffer_samples: NonZeroUsize,
+    #[arg(long, default_value_t = DEFAULT_BUFFER_FLUSH_THRESHOLD)]
+    buffer_flush_threshold: NonZeroUsize,
 
     /// Longest time a sample stays only in memory and the WAL before it is flushed
     /// to a data segment, e.g. 10m. Use 0 to flush only when the buffer is full.
@@ -160,7 +160,7 @@ impl Args {
     fn db_config(&self) -> Result<DbConfig, Box<dyn std::error::Error>> {
         let db_config = DbConfig::builder(&self.data_dir)
             .wal_config(self.wal_config()?)
-            .max_buffer_samples(self.max_buffer_samples)
+            .buffer_flush_threshold(self.buffer_flush_threshold)
             .durability(self.durability)
             .segment_flush_interval(self.segment_flush_interval.into())
             .build()?;

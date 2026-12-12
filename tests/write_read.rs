@@ -15,7 +15,7 @@ use tsdb::{
 fn temp_db() -> (Arc<Db>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let db_config = DbConfig::builder(dir.path())
-        .max_buffer_samples(NonZeroUsize::new(usize::MAX / 2).unwrap())
+        .buffer_flush_threshold(NonZeroUsize::new(usize::MAX / 2).unwrap())
         .build()
         .unwrap();
     let db = Arc::new(Db::open(db_config).unwrap());

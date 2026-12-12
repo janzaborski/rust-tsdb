@@ -12,9 +12,9 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tsdb::{ApiConfig, Db, DbConfig, QueryExecutor, router, run_engine_metrics};
 
-fn db_config(path: &Path, max_buffer_samples: usize) -> DbConfig {
+fn db_config(path: &Path, buffer_flush_threshold: usize) -> DbConfig {
     DbConfig::builder(path)
-        .max_buffer_samples(NonZeroUsize::new(max_buffer_samples).unwrap())
+        .buffer_flush_threshold(NonZeroUsize::new(buffer_flush_threshold).unwrap())
         .build()
         .unwrap()
 }
