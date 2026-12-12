@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tsdb::engine::disk::wal::{
     DEFAULT_BUFFER_CAPACITY, DEFAULT_FLUSH_INTERVAL, DEFAULT_FLUSH_THRESHOLD,
     DEFAULT_GROUP_COMMIT_BYTES, DEFAULT_GROUP_COMMIT_DELAY, DEFAULT_SEGMENT_MAX_BYTES,
@@ -179,17 +181,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
-    let (stop_metrics, shutdown_metrics) = tokio::sync::oneshot::channel();
-    let sampler = tokio::spawn(run_engine_metrics(
+
+    let shutdown_token = CancellationToken::new();
+    let background_tasks = TaskTracker::new();
+
+    background_tasks.spawn({
+        let shutdown_token = shutdown_token.clone();
+        async move {
+            tokio::select! {
+                _ = shutdown_signal() => shutdown_token.cancel(),
+                _ = shutdown_token.cancelled() => {}
+            }
+        }
+    });
+
+    background_tasks.spawn(run_engine_metrics(
         Arc::clone(&db),
         args.engine_metrics_interval.into(),
-        shutdown_metrics,
+        shutdown_token.clone(),
     ));
+
     let served = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
         .await;
-    let _ = stop_metrics.send(());
-    sampler.await?;
+
+    shutdown_token.cancel();
+    background_tasks.close();
+    background_tasks.wait().await;
     served?;
     db.shutdown()?;
     Ok(())

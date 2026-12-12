@@ -22,6 +22,7 @@ libc = "0.2.191"
 xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
 snap = "1.1.2"
 humantime = "2.4.0"
+tokio-util = { version = "0.7.20", features = ["rt"] }
 
 [dev-dependencies]
 hyper = { version = "1.10.1", features = ["client", "http1"] }

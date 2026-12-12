@@ -1,6 +1,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 use crate::engine::metrics::{METRICS, Metric, Snapshot, unix_millis};
 use crate::{
@@ -104,7 +105,7 @@ impl Sampler {
 pub async fn run_engine_metrics(
     db: Arc<Db>,
     interval: Duration,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    shutdown_token: tokio_util::sync::CancellationToken,
 ) {
     if interval.is_zero() {
         return;
@@ -115,7 +116,7 @@ pub async fn run_engine_metrics(
     loop {
         tokio::select! {
             biased;
-            _ = &mut shutdown => break,
+            _ = shutdown_token.cancelled() => break,
             _ = ticks.tick() => {}
         }
         let worker_db = Arc::clone(&db);
