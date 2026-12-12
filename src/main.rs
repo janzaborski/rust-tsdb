@@ -14,7 +14,7 @@ use tsdb::engine::disk::wal::{
 use tsdb::{
     ApiConfig, DEFAULT_DURABILITY, DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
     DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,
-    Db, DbConfig, router, run_engine_metrics,
+    Db, DbConfig, QueryExecutor, router, run_engine_metrics,
 };
 
 const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:9090";
@@ -177,7 +177,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     let db = Arc::new(Db::open(args.db_config()?)?);
-    let app = router(Arc::clone(&db), args.api_config());
+    let query_executor = QueryExecutor::new(tokio::runtime::Handle::current());
+
+    let app = router(Arc::clone(&db), args.api_config(), query_executor);
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);

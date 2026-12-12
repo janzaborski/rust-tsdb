@@ -4,6 +4,7 @@ use axum::http::StatusCode;
 
 use super::decode::DecodeError;
 use crate::engine::{QueryError, WriteError};
+use crate::server::query_executor::QueryExecutorError;
 
 pub(super) fn write_error_status(write_error: &WriteError) -> StatusCode {
     match write_error {
@@ -31,5 +32,12 @@ pub(super) fn decode_error_status(decode_error: &DecodeError) -> StatusCode {
         | DecodeError::EmptyLabelName
         | DecodeError::DuplicateLabel(_)
         | DecodeError::NegativeTimestamp(_) => StatusCode::BAD_REQUEST,
+    }
+}
+
+pub(super) fn query_executor_error_status(query_executor_error: &QueryExecutorError) -> StatusCode {
+    match query_executor_error {
+        QueryExecutorError::ShutDown => StatusCode::SERVICE_UNAVAILABLE,
+        QueryExecutorError::Panicked => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

@@ -1,10 +1,10 @@
 use super::ApiConfig;
-use super::status::query_error_status;
+use super::status::{query_error_status, query_executor_error_status};
+use crate::server::query_executor::{QueryExecutor, QueryExecutorError};
 use crate::{
     Db, QueryError,
     query::{self, EvaluateError},
 };
-
 use axum::{
     Json,
     extract::{
@@ -24,43 +24,44 @@ use std::{
 pub async fn instant_get(
     State(db): State<Arc<Db>>,
     State(api_config): State<ApiConfig>,
+    State(query_executor): State<QueryExecutor>,
     params: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Response {
     match params {
-        Ok(Query(p)) => run(db, p, true, api_config.query_lookback_ms).await,
+        Ok(Query(p)) => run(db, query_executor, p, true, api_config.query_lookback_ms).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
-
 pub async fn instant_post(
     State(db): State<Arc<Db>>,
     State(api_config): State<ApiConfig>,
+    State(query_executor): State<QueryExecutor>,
     params: Result<Form<HashMap<String, String>>, FormRejection>,
 ) -> Response {
     match params {
-        Ok(Form(p)) => run(db, p, true, api_config.query_lookback_ms).await,
+        Ok(Form(p)) => run(db, query_executor, p, true, api_config.query_lookback_ms).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
-
 pub async fn range_get(
     State(db): State<Arc<Db>>,
     State(api_config): State<ApiConfig>,
+    State(query_executor): State<QueryExecutor>,
     params: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Response {
     match params {
-        Ok(Query(p)) => run(db, p, false, api_config.query_lookback_ms).await,
+        Ok(Query(p)) => run(db, query_executor, p, false, api_config.query_lookback_ms).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
-
 pub async fn range_post(
     State(db): State<Arc<Db>>,
     State(api_config): State<ApiConfig>,
+    State(query_executor): State<QueryExecutor>,
     params: Result<Form<HashMap<String, String>>, FormRejection>,
 ) -> Response {
     match params {
-        Ok(Form(p)) => run(db, p, false, api_config.query_lookback_ms).await,
+        Ok(Form(p)) => run(db, query_executor, p, false, api_config.query_lookback_ms).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -69,31 +70,34 @@ type CatalogParams = Vec<(String, String)>;
 
 pub async fn labels_get(
     State(db): State<Arc<Db>>,
+    State(query_executor): State<QueryExecutor>,
     params: Result<Query<CatalogParams>, QueryRejection>,
 ) -> Response {
     match params {
-        Ok(Query(params)) => discover(db, None, params).await,
+        Ok(Query(params)) => discover(db, query_executor, None, params).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
 pub async fn labels_post(
     State(db): State<Arc<Db>>,
+    State(query_executor): State<QueryExecutor>,
     params: Result<Form<CatalogParams>, FormRejection>,
 ) -> Response {
     match params {
-        Ok(Form(params)) => discover(db, None, params).await,
+        Ok(Form(params)) => discover(db, query_executor, None, params).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
 pub async fn label_values(
     State(db): State<Arc<Db>>,
+    State(query_executor): State<QueryExecutor>,
     Path(name): Path<String>,
     params: Result<Query<CatalogParams>, QueryRejection>,
 ) -> Response {
     match params {
-        Ok(Query(params)) => discover(db, Some(name), params).await,
+        Ok(Query(params)) => discover(db, query_executor, Some(name), params).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -123,7 +127,12 @@ fn discovery_params(params: CatalogParams) -> Result<(Vec<query::Selector>, usiz
     Ok((selectors, limit))
 }
 
-async fn discover(db: Arc<Db>, name: Option<String>, params: CatalogParams) -> Response {
+async fn discover(
+    db: Arc<Db>,
+    query_executor: QueryExecutor,
+    name: Option<String>,
+    params: CatalogParams,
+) -> Response {
     if !db.is_running() {
         return query_error(&QueryError::Unavailable(db.db_state()));
     }
@@ -131,38 +140,40 @@ async fn discover(db: Arc<Db>, name: Option<String>, params: CatalogParams) -> R
         Ok(params) => params,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let mut values = if selectors.is_empty() {
-            let mut values = db.catalog(name.as_deref());
-            values.sort_unstable();
-            values
-        } else {
-            let mut values = BTreeSet::new();
-            for selector in selectors {
-                for labels in db.series_labels(&selector.index_matchers()) {
-                    if !selector.matches(&labels) {
-                        continue;
-                    }
-                    match &name {
-                        None => values.extend(labels.iter().map(|(key, _)| key.to_owned())),
-                        Some(name) => values.extend(labels.get(name).map(str::to_owned)),
+    let result = query_executor
+        .run(move || {
+            let mut values = if selectors.is_empty() {
+                let mut values = db.catalog(name.as_deref());
+                values.sort_unstable();
+                values
+            } else {
+                let mut values = BTreeSet::new();
+                for selector in selectors {
+                    for labels in db.series_labels(&selector.index_matchers()) {
+                        if !selector.matches(&labels) {
+                            continue;
+                        }
+                        match &name {
+                            None => values.extend(labels.iter().map(|(key, _)| key.to_owned())),
+                            Some(name) => values.extend(labels.get(name).map(str::to_owned)),
+                        }
                     }
                 }
+                values.into_iter().collect()
+            };
+            if limit > 0 {
+                values.truncate(limit);
             }
-            values.into_iter().collect()
-        };
-        if limit > 0 {
-            values.truncate(limit);
-        }
-        values
-    })
-    .await;
+            values
+        })
+        .await;
     match result {
         Ok(values) => Json(json!({"status":"success","data":values})).into_response(),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(query_executor_error_value) => query_executor_error(&query_executor_error_value),
     }
 }
 
+/// A Prometheus API error body. `errorType` follows the status code.
 fn error(status: StatusCode, message: String) -> Response {
     let error_type = match status {
         StatusCode::BAD_REQUEST => "bad_data",
@@ -181,6 +192,14 @@ fn query_error(query_error: &QueryError) -> Response {
     error(query_error_status(query_error), query_error.to_string())
 }
 
+/// The one place that maps evaluation errors to HTTP status codes.
+fn query_executor_error(query_executor_error: &QueryExecutorError) -> Response {
+    error(
+        query_executor_error_status(query_executor_error),
+        query_executor_error.to_string(),
+    )
+}
+
 fn evaluate_error(evaluate_error: &EvaluateError) -> Response {
     match evaluate_error {
         EvaluateError::Invalid(message) => error(StatusCode::BAD_REQUEST, message.clone()),
@@ -190,8 +209,13 @@ fn evaluate_error(evaluate_error: &EvaluateError) -> Response {
         EvaluateError::Query(query_error_value) => query_error(query_error_value),
     }
 }
-
-async fn run(db: Arc<Db>, p: HashMap<String, String>, instant: bool, lookback_ms: u64) -> Response {
+async fn run(
+    db: Arc<Db>,
+    query_executor: QueryExecutor,
+    p: HashMap<String, String>,
+    instant: bool,
+    lookback_ms: u64,
+) -> Response {
     if !db.is_running() {
         return query_error(&QueryError::Unavailable(db.db_state()));
     }
@@ -227,14 +251,13 @@ async fn run(db: Arc<Db>, p: HashMap<String, String>, instant: bool, lookback_ms
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    match tokio::task::spawn_blocking(move || {
-        query::evaluate(&db, expr, start, end, step, instant, lookback_ms)
-    })
-    .await
+    match query_executor
+        .run(move || query::evaluate(&db, expr, start, end, step, instant, lookback_ms))
+        .await
     {
         Ok(Ok(data)) => Json(json!({"status":"success","data":data})).into_response(),
         Ok(Err(evaluate_error_value)) => evaluate_error(&evaluate_error_value),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(query_executor_error_value) => query_executor_error(&query_executor_error_value),
     }
 }
 pub async fn buildinfo() -> Json<serde_json::Value> {

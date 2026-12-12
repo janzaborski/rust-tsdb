@@ -12,3 +12,4 @@ pub use server::api::{
     DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS, router,
 };
 pub use server::engine_metrics::{DEFAULT_ENGINE_METRICS_INTERVAL, run_engine_metrics};
+pub use server::query_executor::QueryExecutor;
