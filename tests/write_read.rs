@@ -4,28 +4,42 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
-use tokio::runtime::Handle;
 use tower::ServiceExt;
 use tsdb::{
-    ApiConfig, Db, DbConfig, QueryExecutor, WriteBatch,
+    ApiConfig, DEFAULT_MAX_QUEUED_QUERIES, DEFAULT_QUERY_TIMEOUT, Db, DbConfig, QueryExecutor,
+    QueryRuntime, WriteBatch,
     model::{LabelSet, Sample},
     router,
 };
 
 fn temp_db() -> (Arc<Db>, tempfile::TempDir) {
+    let never_flush = NonZeroUsize::new(usize::MAX / 2).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let db_config = DbConfig::builder(dir.path())
-        .buffer_flush_threshold_samples(NonZeroUsize::new(usize::MAX / 2).unwrap())
+        .buffer_flush_threshold_samples(never_flush)
+        .max_buffer_samples(never_flush)
         .build()
         .unwrap();
     let db = Arc::new(Db::open(db_config).unwrap());
     (db, dir)
 }
 
+/// A real query runtime, like the server's. Keep it alive as long as any router
+/// built from it: queries on a dropped runtime fail with 503 "shut down".
+fn query_runtime() -> QueryRuntime {
+    QueryRuntime::build(
+        NonZeroUsize::MIN,
+        DEFAULT_MAX_QUEUED_QUERIES,
+        DEFAULT_QUERY_TIMEOUT,
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn write_then_read_roundtrips() {
+    let query_runtime = query_runtime();
     let (db, _dir) = temp_db();
-    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(&query_runtime));
 
     let write_body = json!([{
         "labels": {"__name__": "cpu_usage", "host": "abc"},
@@ -77,8 +91,9 @@ async fn write_then_read_roundtrips() {
 
 #[tokio::test]
 async fn empty_series_writes_do_not_break_reads_or_change_existing_samples() {
+    let query_runtime = query_runtime();
     let (db, _dir) = temp_db();
-    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(&query_runtime));
 
     for body in [
         json!([
@@ -122,8 +137,9 @@ async fn empty_series_writes_do_not_break_reads_or_change_existing_samples() {
 
 #[tokio::test]
 async fn read_rejects_malformed_and_reversed_time_ranges() {
+    let query_runtime = query_runtime();
     let (db, _dir) = temp_db();
-    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(&query_runtime));
     for query in [
         "start=oops",
         "end=bad",
@@ -157,6 +173,7 @@ async fn read_rejects_malformed_and_reversed_time_ranges() {
 
 #[tokio::test]
 async fn read_preserves_default_and_inclusive_time_bounds() {
+    let query_runtime = query_runtime();
     let (db, _dir) = temp_db();
     db.write(WriteBatch {
         series: vec![(
@@ -169,7 +186,7 @@ async fn read_preserves_default_and_inclusive_time_bounds() {
         )],
     })
     .unwrap();
-    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(&query_runtime));
 
     for (uri, expected_count) in [
         ("/debug/read", 3),
@@ -203,8 +220,9 @@ async fn read_preserves_default_and_inclusive_time_bounds() {
 
 #[tokio::test]
 async fn writes_discard_old_and_duplicate_samples_and_still_return_success() {
+    let query_runtime = query_runtime();
     let (db, _dir) = temp_db();
-    let app = router(db, ApiConfig::new(), QueryExecutor::new(Handle::current()));
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(&query_runtime));
     for samples in [
         json!([{"t": 200, "v": 2}, {"t": 100, "v": 1}, {"t": 200, "v": 9}, {"t": 300, "v": 3}]),
         json!([{"t": 100, "v": 9}, {"t": 300, "v": 9}]),

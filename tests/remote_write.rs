@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use axum::{
@@ -8,9 +9,11 @@ use axum::{
 use serde_json::{Value, json};
 use snap::raw::Encoder;
 use tempfile::TempDir;
-use tokio::runtime::Handle;
 use tower::ServiceExt;
-use tsdb::{ApiConfig, Db, DbConfig, QueryExecutor, router};
+use tsdb::{
+    ApiConfig, DEFAULT_MAX_QUEUED_QUERIES, DEFAULT_QUERY_TIMEOUT, Db, DbConfig, QueryExecutor,
+    QueryRuntime, router,
+};
 
 const WRITE_REQUEST: &str = "application/x-protobuf; proto=prometheus.WriteRequest";
 type Labels<'a> = &'a [(&'a str, &'a [u8])];
@@ -74,19 +77,24 @@ async fn write(
     (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
-/// A router over a fresh database. Keep the `TempDir` alive as long as the router:
-/// dropping it deletes the directory under the open database.
-fn app() -> (TempDir, Router) {
+/// A router over a fresh database, with the query runtime and the directory it
+/// needs. Bind all three: dropping the runtime fails queries, and dropping the
+/// directory deletes it under the open database.
+fn app() -> (TempDir, QueryRuntime, Router) {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(DbConfig::new(dir.path())).unwrap();
-    (
-        dir,
-        router(
-            Arc::new(db),
-            ApiConfig::new(),
-            QueryExecutor::new(Handle::current()),
-        ),
+    let query_runtime = QueryRuntime::build(
+        NonZeroUsize::MIN,
+        DEFAULT_MAX_QUEUED_QUERIES,
+        DEFAULT_QUERY_TIMEOUT,
     )
+    .unwrap();
+    let router = router(
+        Arc::new(db),
+        ApiConfig::new(),
+        QueryExecutor::new(&query_runtime),
+    );
+    (dir, query_runtime, router)
 }
 
 async fn read(app: &Router) -> Value {
@@ -107,7 +115,7 @@ async fn read(app: &Router) -> Value {
 
 #[tokio::test]
 async fn remote_write_preserves_samples_and_canonicalizes_label_order() {
-    let (_dir, app) = app();
+    let (_dir, _query_runtime, app) = app();
     let mut request = Vec::new();
     series(
         &mut request,
@@ -148,7 +156,7 @@ async fn remote_write_preserves_samples_and_canonicalizes_label_order() {
 
 #[tokio::test]
 async fn remote_write_ignores_unknown_protobuf_fields_and_series_without_samples() {
-    let (_dir, app) = app();
+    let (_dir, _query_runtime, app) = app();
 
     // Field 15 is unknown at each level. Exercise each supported wire encoding.
     let mut name = vec![0x78, 0x96, 0x01]; // Varint 150.
@@ -192,7 +200,7 @@ async fn remote_write_ignores_unknown_protobuf_fields_and_series_without_samples
 
 #[tokio::test]
 async fn remote_write_rejects_bad_headers_and_payloads_without_ingesting() {
-    let (_dir, app) = app();
+    let (_dir, _query_runtime, app) = app();
     let mut seed = Vec::new();
     series(
         &mut seed,
@@ -272,7 +280,7 @@ async fn remote_write_rejects_bad_headers_and_payloads_without_ingesting() {
 
 #[tokio::test]
 async fn remote_write_enforces_compressed_and_decompressed_limits() {
-    let (_dir, app) = app();
+    let (_dir, _query_runtime, app) = app();
     let (status, _) = write(&app, WRITE_REQUEST, "snappy", vec![0; (16 << 20) + 1]).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 

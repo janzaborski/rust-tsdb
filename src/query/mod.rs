@@ -524,11 +524,14 @@ mod tests {
         super::evaluate(
             db,
             expr,
-            start,
-            end,
-            step,
-            instant,
+            EvaluationRange {
+                start,
+                end,
+                step,
+                instant,
+            },
             crate::DEFAULT_QUERY_LOOKBACK_MS,
+            QueryDeadline::after(Duration::from_secs(60)),
         )
     }
 

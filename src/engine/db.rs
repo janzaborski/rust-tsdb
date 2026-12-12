@@ -481,9 +481,11 @@ impl TestDb {
     pub(crate) fn new() -> Self {
         use std::time::Duration;
 
+        let never_flush = std::num::NonZeroUsize::new(usize::MAX / 2).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let db_config = DbConfig::builder(dir.path())
-            .buffer_flush_threshold_samples(std::num::NonZeroUsize::new(usize::MAX / 2).unwrap())
+            .buffer_flush_threshold_samples(never_flush)
+            .max_buffer_samples(never_flush)
             .segment_flush_interval(Duration::ZERO)
             .build()
             .unwrap();
@@ -506,9 +508,23 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Barrier;
     use std::thread;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::*;
+    use crate::engine::DEFAULT_MAX_BUFFER_SAMPLES;
+
+    /// Waits for something the background flusher does, failing after a few seconds.
+    /// Writes no longer flush themselves, so their effects are only eventual.
+    fn eventually(what: &str, condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     fn db_config(path: &Path, buffer_flush_threshold_samples: usize) -> DbConfig {
         DbConfig::builder(path)
@@ -558,13 +574,13 @@ mod tests {
             ],
         })
         .unwrap();
-        assert!(
+        eventually("the flusher to empty memory", || {
             db.shared
                 .index
                 .series(&[])
                 .iter()
                 .all(|series| series.lock().samples().is_empty())
-        );
+        });
 
         db.write(WriteBatch {
             series: vec![(labels("a"), vec![Sample::new(300, 4.0)])],
@@ -655,12 +671,12 @@ mod tests {
         assert!(Db::open(db_config(&dir.0, 1)).is_err());
 
         fs::create_dir(dir.0.join("segment-00000000000000000000.tmp")).unwrap();
-        // The write succeeds; the flush it triggers fails and stops the database.
+        // The write succeeds; the background flush it triggers fails and stops the database.
         db.write(WriteBatch {
             series: vec![(labels("a"), vec![Sample::new(1, 1.0)])],
         })
         .unwrap();
-        assert_eq!(db.db_state(), DbState::Failed);
+        eventually("the failed flush", || db.db_state() == DbState::Failed);
         assert!(matches!(
             db.write(WriteBatch {
                 series: vec![(labels("a"), vec![Sample::new(2, 1.0)])],
@@ -817,18 +833,24 @@ mod tests {
             start.wait();
             for _ in 0..16 {
                 db.flush().unwrap();
-                let (active, flushing, _) = db.shared.metric_buffer_counts();
+                let (active, flushing, _, _) = db.shared.metric_buffer_counts();
                 assert!(active <= 128);
                 assert!(flushing <= 128);
                 thread::yield_now();
             }
         });
+        // The background flusher may still hold a wake-up from the writes; stop it so
+        // the counts below are not changing under the assertions.
+        db.segment_flusher.stop();
 
-        let (active, flushing, _) = db.shared.metric_buffer_counts();
+        let (active, flushing, _, _) = db.shared.metric_buffer_counts();
         assert_eq!(db.shared.buffered_samples.load(Ordering::Relaxed), active);
         assert_eq!(flushing, 0);
         db.flush().unwrap();
-        assert_eq!(db.shared.metric_buffer_counts(), (0, 0, 16));
+        assert_eq!(
+            db.shared.metric_buffer_counts(),
+            (0, 0, 16, DEFAULT_MAX_BUFFER_SAMPLES.get())
+        );
         assert_eq!(db.shared.buffered_samples.load(Ordering::Relaxed), 0);
         let series = db.query(&[], TimeRange::new(1, 64)).unwrap();
         assert_eq!(series.iter().map(|s| s.samples.len()).sum::<usize>(), 128);
