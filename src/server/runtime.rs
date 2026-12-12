@@ -41,11 +41,12 @@ impl ServerRuntime {
             api_config,
             query_threads,
             engine_metrics_interval,
+            max_queued_queries,
         } = server_config;
 
         let db = Arc::new(Db::open(db_config)?);
         let listener = TcpListener::bind(&listen_address).await?;
-        let query_runtime = QueryRuntime::build(query_threads)?;
+        let query_runtime = QueryRuntime::build(query_threads, max_queued_queries)?;
         let router = router(Arc::clone(&db), api_config, query_runtime.executor());
 
         Ok(Self {
@@ -71,6 +72,7 @@ impl ServerRuntime {
             router,
             query_runtime,
             engine_metrics_interval,
+            ..
         } = self;
 
         tracing::info!("listening on {}", listener.local_addr()?);

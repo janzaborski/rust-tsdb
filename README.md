@@ -28,6 +28,7 @@ The most commonly changed flags:
 | `--query-lookback` | `5m` | Maximum age of a sample for plain metric selectors |
 | `--engine-metrics-interval` | `10s` | Interval between stored engine snapshots; `0` disables them |
 | `--query-threads` | half the CPUs, at least 1 | Worker threads that run queries, separate from those serving HTTP |
+| --max-queued-queries | 64 | Queries that may wait for a query thread; more get 503 |
 | `--max-request-body-bytes` | `16777216` (16 MiB) | Largest request body on any endpoint, as received |
 | `--max-decompressed-body-bytes` | `33554432` (32 MiB) | Largest remote-write body after snappy decompression |
 

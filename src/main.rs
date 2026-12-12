@@ -11,8 +11,9 @@ use tsdb::engine::disk::wal::{
 use tsdb::{
     ApiConfig, DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES, DEFAULT_DURABILITY,
     DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
-    DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,
-    DEFAULT_SEGMENT_FLUSH_INTERVAL, DbConfig, ServerConfig, ServerRuntime,
+    DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_QUEUED_QUERIES,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS, DEFAULT_SEGMENT_FLUSH_INTERVAL,
+    DbConfig, ServerConfig, ServerRuntime,
 };
 
 const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:9090";
@@ -77,6 +78,11 @@ struct Args {
     /// Larger requests get 413.
     #[arg(long, default_value_t = DEFAULT_MAX_DECOMPRESSED_BODY_BYTES)]
     max_decompressed_body_bytes: NonZeroUsize,
+
+    /// Queries that may wait for a query thread; more are refused with 503.
+    /// Use 0 to refuse any query that finds every thread busy.
+    #[arg(long, default_value_t = DEFAULT_MAX_QUEUED_QUERIES)]
+    max_queued_queries: usize,
 
     /// Size at which the active WAL segment is closed and a new one started.
     #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_SEGMENT_MAX_BYTES)]
@@ -187,7 +193,8 @@ impl Args {
     fn server_config(&self) -> ServerConfig {
         let mut server_config_builder = ServerConfig::builder(&self.listen)
             .api_config(self.api_config())
-            .engine_metrics_interval(self.engine_metrics_interval.into());
+            .engine_metrics_interval(self.engine_metrics_interval.into())
+            .max_queued_queries(self.max_queued_queries);
         if let Some(query_threads) = self.query_threads {
             server_config_builder = server_config_builder.query_threads(query_threads);
         }

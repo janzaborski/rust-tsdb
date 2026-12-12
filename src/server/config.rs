@@ -5,12 +5,15 @@ use crate::server::api::ApiConfig;
 use crate::server::engine_metrics::DEFAULT_ENGINE_METRICS_INTERVAL;
 use crate::server::query_executor::default_query_threads;
 
+pub const DEFAULT_MAX_QUEUED_QUERIES: usize = 64;
+
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub(crate) listen_address: String,
     pub(crate) api_config: ApiConfig,
     pub(crate) query_threads: NonZeroUsize,
     pub(crate) engine_metrics_interval: Duration,
+    pub(crate) max_queued_queries: usize,
 }
 
 #[must_use]
@@ -26,6 +29,7 @@ impl ServerConfig {
                 api_config: ApiConfig::new(),
                 query_threads: default_query_threads(),
                 engine_metrics_interval: DEFAULT_ENGINE_METRICS_INTERVAL,
+                max_queued_queries: DEFAULT_MAX_QUEUED_QUERIES,
             },
         }
     }
@@ -48,6 +52,11 @@ impl ServerConfigBuilder {
 
     pub fn engine_metrics_interval(mut self, engine_metrics_interval: Duration) -> Self {
         self.server_config.engine_metrics_interval = engine_metrics_interval;
+        self
+    }
+
+    pub fn max_queued_queries(mut self, max_queued_queries: usize) -> Self {
+        self.server_config.max_queued_queries = max_queued_queries;
         self
     }
 

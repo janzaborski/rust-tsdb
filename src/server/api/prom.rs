@@ -7,13 +7,15 @@ use crate::{
 };
 use axum::{
     Json,
+    body::Bytes,
     extract::{
         Form, Path, Query, State,
         rejection::{FormRejection, QueryRejection},
     },
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -208,6 +210,28 @@ fn evaluate_error(evaluate_error: &EvaluateError) -> Response {
         EvaluateError::Query(query_error_value) => query_error(query_error_value),
     }
 }
+
+#[derive(Serialize)]
+struct Success<'a, T> {
+    status: &'static str,
+    data: &'a T,
+}
+
+/// The body of a successful Prometheus API response. Called on the query runtime,
+/// so a large result is serialized there and the server runtime only sends bytes.
+fn success_body(data: &impl Serialize) -> Bytes {
+    serde_json::to_vec(&Success {
+        status: "success",
+        data,
+    })
+    .expect("serializing to a Vec only fails for non-string map keys")
+    .into()
+}
+
+fn json_response(body: Bytes) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
 async fn run(
     db: Arc<Db>,
     query_executor: QueryExecutor,
@@ -251,14 +275,18 @@ async fn run(
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     match query_executor
-        .run(move || query::evaluate(&db, expr, start, end, step, instant, lookback_ms))
+        .run(move || {
+            query::evaluate(&db, expr, start, end, step, instant, lookback_ms)
+                .map(|data| success_body(&data))
+        })
         .await
     {
-        Ok(Ok(data)) => Json(json!({"status":"success","data":data})).into_response(),
+        Ok(Ok(body)) => json_response(body),
         Ok(Err(evaluate_error_value)) => evaluate_error(&evaluate_error_value),
         Err(query_executor_error_value) => query_executor_error(&query_executor_error_value),
     }
 }
+
 pub async fn buildinfo() -> Json<serde_json::Value> {
     Json(
         json!({"status":"success","data":{"version":env!("CARGO_PKG_VERSION"),"revision":"","branch":"","buildUser":"tsdb","buildDate":"","goVersion":""}}),
