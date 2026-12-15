@@ -1,0 +1,677 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[polish]{babel}
+\usepackage{lmodern,booktabs,array,colortbl,tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\definecolor{ink}{HTML}{142D42}
+\definecolor{accent}{HTML}{007F83}
+\definecolor{muted}{HTML}{536778}
+\definecolor{pale}{HTML}{EAF5F4}
+\setbeamercolor{normal text}{fg=ink,bg=white}
+\setbeamercolor{structure}{fg=accent}
+\setbeamercolor{frametitle}{fg=ink}
+\setbeamercolor{block title}{fg=white,bg=accent}
+\setbeamercolor{block body}{fg=ink,bg=pale}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+\setbeamerfont{block title}{size=\normalsize,series=\bfseries}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize items}[circle]
+\setbeamertemplate{headline}{}
+\setbeamersize{text margin left=8mm,text margin right=8mm}
+\setbeamertemplate{frametitle}{\vspace{3mm}\insertframetitle\par\vspace{1mm}}
+\setbeamertemplate{footline}{%
+  \hfill\textcolor{muted}{\scriptsize\insertframenumber/\inserttotalframenumber}\hspace{8mm}\vspace{3mm}}
+\newcommand{\takeaway}[1]{\par\vspace{2mm}{\setlength{\fboxsep}{5pt}%
+  \colorbox{pale}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{#1}}}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+% Kompilacja w docs/seminarium: latexmk -pdf prezentacja2-wal.tex
+% Wersja dla prowadzących:
+% pdflatex -jobname=notatki2-wal '\def\notatki{1}\input{prezentacja2-wal.tex}'
+\ifdefined\notatki
+  \setbeameroption{show only notes}
+  \setbeamercolor{note title}{fg=ink,bg=pale}
+  \setbeamercolor{note page}{fg=ink,bg=white}
+  \setbeamerfont{note page}{size=\footnotesize}
+\fi
+\graphicspath{{./}{docs/seminarium/}}
+\title{Stary plik się kończy, zapisy trwają}
+\author{Hubert Błonowski i Jan Zaborski}
+\hypersetup{pdfauthor={Hubert Błonowski, Jan Zaborski}}
+\newcommand{\hi}[1]{\textbf{\textcolor{accent}{#1}}}
+\newcommand{\mutedtext}[1]{{\small\color{muted}#1\par}}
+\newcommand{\kicker}[1]{{\small\color{accent}\bfseries #1\par}\vspace{2mm}}
+\newcommand{\displayline}[1]{{\fontsize{24}{29}\selectfont\bfseries #1\par}}
+\newcommand{\resultline}[1]{\centering\large #1\par}
+\newcommand{\speaker}[3]{\note{\hi{#1 \enspace #2}\par\vspace{2mm}#3}}
+\newcommand{\backup}[2]{\note{\hi{Dodatek \enspace #1}\par\vspace{2mm}#2}}
+\tikzset{
+  box/.style={draw=accent,fill=pale,rounded corners=2pt,align=center,
+    minimum height=11mm,inner sep=2pt,font=\small},
+  quiet/.style={box,fill=white,draw=muted!75},
+  strong/.style={box,fill=accent,text=white,font=\small\bfseries},
+  lane/.style={font=\small,anchor=west,inner sep=0pt},
+  flow/.style={-{Stealth[length=2mm]},thick,accent},
+  back/.style={-{Stealth[length=2mm]},thick,dashed,ink},
+  caption/.style={font=\footnotesize,text=muted,align=center,inner sep=1pt},
+  rowlabel/.style={anchor=west,font=\small\bfseries,inner sep=0pt},
+  track/.style={draw=muted!45,thin},
+  marker/.style={ink,densely dashed,thick}
+}
+\newenvironment{diagram}[1]{%
+  \par\centering\begin{tikzpicture}[x=.98mm,y=-1mm]
+  \path[use as bounding box] (0,0) rectangle (144,#1);
+}{\end{tikzpicture}\par}
+\newcommand{\strip}[6]{%
+  \path[draw=#4,fill=#4,rounded corners=.8pt] (#1,{#3-5}) rectangle (#2,{#3+5});
+  \node[font=\small,inner sep=1pt,text=#5] at ({(#1+#2)/2},#3) {#6};}
+\newcommand{\recorda}[3]{\strip{#1}{#2}{#3}{accent}{white}{A}}
+\newcommand{\recordb}[3]{\strip{#1}{#2}{#3}{ink}{white}{B}}
+\newcommand{\emptystrip}[3]{\strip{#1}{#2}{#3}{pale}{ink}{miejsce na kolejne dane}}
+\newcommand{\byteaxis}[3]{%
+  \draw[track] (35,#3)--(#2,#3);
+  \foreach \x/\n in {35/100,75/140,135/200}{
+    \ifnum\x>#1\relax\else
+      \draw[muted] (\x,{#3-1.6})--(\x,{#3+1.6});
+      \node[caption] at (\x,{#3+5.5}) {\n};
+    \fi
+  }}
+\newcommand{\cutline}[2]{\draw[marker] (75,#1)--(75,#2);}
+\newcommand{\codestep}[1]{{\large\ttfamily\color{ink}#1\par}}
+\newcommand{\stage}[4]{%
+  \node[strong,minimum width=30mm,minimum height=8mm] at (16,#1) {#2};
+  \node[lane] at (36,#1) {#3};
+  \node[caption,anchor=west] at (36,{#1+6}) {#4};}
+\newcommand{\rowline}[2]{%
+  \node[rowlabel] at (0,#1) {#2};
+  \draw[track] (35,#1)--(143,#1);}
+\newcommand{\direction}{\node[caption,anchor=east] at (143,3) {czas biegnie w prawo};}
+
+\begin{document}
+
+\begin{frame}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.49\linewidth}
+      {\color{accent}\large Seminarium dyplomowe II}\par\vspace{3mm}
+      \displayline{Stary plik się kończy,\\zapisy trwają}
+      \vspace{4mm}
+      {\small Dwa rekordy i jedna funkcja w rust-tsdb}\par\vspace{5mm}
+      Hubert Błonowski i Jan Zaborski
+    \end{column}
+    \begin{column}{.50\linewidth}
+      \centering\includegraphics[width=\linewidth]{mini-tsdb-crab.png}
+    \end{column}
+  \end{columns}
+  \speaker{Jan}{0:00--0:35}{
+    Dzisiaj zatrzymamy się przy jednej funkcji z naszego projektu. W momencie, w którym
+    baza chce zmienić plik dziennika, inny wątek może nadal dopisywać pomiary.
+    Przejdziemy przez ten moment na dwóch rekordach. Najpierw pokażę, jak oddajemy
+    cały bufor wątkowi dyskowemu, a Hubert pokaże, co się zmienia, gdy oba rekordy
+    zdążą znaleźć się w tym samym buforze.}
+\end{frame}
+
+\section{Oddajemy pełny bufor}
+
+\begin{frame}{Baza zmienia plik w trakcie zapisu}
+  \kicker{Docelowy podział dwóch kolejnych rekordów}
+  \begin{diagram}{38}
+    \node[caption] at (55,6) {stary plik WAL};
+    \node[caption] at (105,6) {następny plik WAL};
+    \recorda{35}{75}{19}
+    \recordb{75}{135}{19}
+    \cutline{10}{29}
+    \byteaxis{135}{135}{32}
+  \end{diagram}
+  \vspace{3mm}
+  \resultline{Granica biegnie między A i B.}
+  \speaker{Jan}{0:35--2:00}{
+    WAL to dziennik, do którego dopisujemy informacje o zapisach. Jeden rekord jest
+    zamkniętą porcją zakodowanych bajtów. W tym przykładzie pokażemy dwie takie porcje,
+    A i B, narysowane w kolejności dopisania. Liczby u dołu to ilustracyjne pozycje
+    w strumieniu bajtów dziennika. Na ich podstawie będziemy za chwilę rozliczać,
+    co gdzie zapisano.
+
+    Czasem chcemy zamknąć bieżący plik i zacząć pisać do następnego. Mówimy wtedy
+    o rotacji pliku. Jest ona potrzebna na przykład wtedy, kiedy baza odkłada porcję
+    danych do gotowego segmentu i musi ustalić granicę między starszymi a nowszymi
+    wpisami dziennika. Na końcu przykładu A ma być w starym pliku, a B w następnym.
+    Zanim przejdziemy do samego podziału, prześledźmy zwykłe przekazanie danych do zapisu.}
+\end{frame}
+
+\begin{frame}{Jeden wątek dopisuje. Drugi zapisuje do pliku.}
+  \begin{diagram}{45}
+    \node[quiet,minimum width=34mm] (p) at (19,16) {wątek przyjmujący\\zapis};
+    \node[strong,minimum width=37mm] (buf) at (72,16) {wspólny bufor\\w RAM};
+    \node[quiet,minimum width=37mm] (f) at (125,16) {wątek zapisujący\\WAL};
+    \draw[flow] (p.east)--node[caption,above]{dopisz}(buf.west);
+    \draw[flow] (buf.east)--node[caption,above]{odbierz}(f.west);
+    \node[box,minimum width=36mm] (disk) at (125,37) {plik WAL};
+    \draw[flow] (f.south)--(disk.north);
+    \node[caption] at (72,35) {dostęp do bufora\\pod jedną blokadą};
+  \end{diagram}
+  \speaker{Jan}{2:00--3:35}{
+    Wątek przyjmujący zapis z góry wie, ile bajtów będzie dopisywał. Koduje cały
+    rekord do pomocniczego bufora. Dopiero na czas dopisania zakodowanej porcji
+    bierze blokadę współdzielonego wektora. Na rysunku jest jeden producent, choć
+    takich żądań w praktyce może być wiele. Blokada daje każdemu producentowi
+    chwilę wyłącznego dostępu. Bajty dwóch rekordów nie wymieszają się podczas dopisywania.
+
+    Po prawej działa jeden wątek zapisujący dziennik. On też uzyskuje tę blokadę,
+    kiedy chce odebrać zakolejkowane dane. Plik jest jego zadaniem. Wątki
+    przyjmujące żądania zajmują się w tym czasie kodowaniem kolejnych rekordów.
+    Kluczowa jest chwila przekazania bajtów. Musimy to zrobić tak, żeby wolniejsza
+    praca przy pliku nie trzymała przez cały czas blokady bufora.}
+\end{frame}
+
+\begin{frame}{Zapis pod blokadą zatrzymałby dopisywanie}
+  \begin{diagram}{43}
+    \direction
+    \rowline{14}{Zapis WAL}
+    \rowline{32}{Kolejny zapis}
+    \strip{36}{52}{14}{pale}{ink}{pobierz}
+    \strip{53}{112}{14}{accent}{white}{zapis do pliku}
+    \strip{63}{112}{32}{muted!17}{ink}{czeka na blokadę}
+    \strip{113}{143}{32}{pale}{ink}{dopisz}
+    \draw[marker] (112.5,8)--(112.5,39);
+    \node[caption,anchor=west,fill=white] at (113.5,9) {zwolnienie blokady};
+  \end{diagram}
+  \vspace{2mm}
+  \resultline{Czas operacji dyskowej staje się czasem oczekiwania na dopisanie.}
+  \speaker{Jan}{3:35--5:30}{
+    Najprostsza implementacja mogłaby wziąć blokadę, zapisać zawartość wektora
+    prosto do pliku, opróżnić wektor i dopiero potem zwolnić blokadę.
+    Dane byłyby w bezpiecznej kolejności, a kod byłby krótki. Spójrzmy jednak
+    na obie osie. Kiedy wątek z góry zapisuje do pliku, na dole przychodzi już
+    kolejny rekord. Jego producent nie może go dopisać, choć chodzi tylko o zmianę
+    wektora w pamięci. Czeka, aż zakończy się całe wywołanie związane z plikiem.
+
+    Długość kresek na rysunku jest umowna. Jeśli system w danym momencie zapisuje
+    szybko, czekanie będzie krótkie. Gdy plik lub system jest obciążony, czas
+    tej operacji zaczyna wpływać też na wątki dopisujące do bufora.
+    Można zwolnić blokadę wcześniej, kopiując pod nią zawartość do osobnego
+    wektora. To poprawia zakres blokady, ale pojawia się koszt kopiowania całej
+    porcji przy każdym odebraniu. W naszej zwykłej ścieżce oddajemy wątkowi
+    dyskowemu sam wektor.}
+\end{frame}
+
+\begin{frame}{Przed zamianą istnieją już dwa wektory}
+  \kicker{Stan w pamięci przed \code{take()}}
+  \begin{diagram}{51}
+    \node[box,minimum width=36mm] (v1) at (22,11) {\code{buf}};
+    \node[box,minimum width=36mm] (v2) at (22,36) {\code{spare}};
+    \node[caption] at (102,3) {dwie osobne alokacje na stercie};
+    \recorda{70}{136}{11}
+    \emptystrip{70}{136}{36}
+    \draw[flow] (v1.east)--(69,11);
+    \draw[flow] (v2.east)--(69,36);
+    \node[caption,anchor=west] at (2,22) {wspólny wektor};
+    \node[caption,anchor=west] at (2,47) {zapas wątku WAL};
+  \end{diagram}
+  \speaker{Jan}{5:30--7:30}{
+    Rustowy Vec pozwala oddzielić sam wektor od jego danych. Wektor ma właściciela
+    oraz informację, gdzie są jego bajty, ile ich jest i ile miejsca przydzielono.
+    Narysowałem te informacje jako dwie ramki po lewej, a alokacje jako pola po prawej.
+    Strzałka pokazuje, którą alokację posiada dany wektor. Układ jest schematyczny,
+    bez założeń o kolejności pól w pamięci.
+
+    Wspólny buf zawiera teraz rekord A. Wątek WAL ma oddzielny wektor spare.
+    Jego długość wynosi zero, ale to nie znaczy, że zabraliśmy mu całą pamięć.
+    Mógł już wcześniej używać swojej alokacji, opróżnić ją i zachować miejsce na
+    kolejną porcję. Gdy producent dopisuje A do wspólnego bufora, jego bajty są
+    kopiowane do tego wektora. Ta kopia nadal występuje w naszej implementacji.
+
+    Oszczędność dotyczy następnego kroku. Wątek WAL chce odebrać wszystkie bajty,
+    które w tej chwili czekają. Ma pod ręką drugi wektor, który może pozostawić
+    producentom.}
+\end{frame}
+
+\begin{frame}{\code{swap} zmienia właścicieli, a bajty zostają w miejscu}
+  \kicker{Stan w pamięci po \code{mem::swap(\&mut g.buf, spare)}}
+  \begin{diagram}{49}
+    \node[box,minimum width=36mm] (v1) at (22,11) {\code{buf}};
+    \node[box,minimum width=36mm] (v2) at (22,36) {\code{spare}};
+    \recorda{70}{136}{11}
+    \emptystrip{70}{136}{36}
+    \draw[flow] (v1.east) to[out=-9,in=175] (69,36);
+    \draw[flow] (v2.east) to[out=9,in=185] (69,11);
+    \node[caption] at (102,3) {te same alokacje i te same bajty};
+    \node[caption,anchor=west] at (2,22) {wspólny wektor};
+    \node[caption,anchor=west] at (2,47) {zapas wątku WAL};
+  \end{diagram}
+  \speaker{Jan}{7:30--9:45}{
+    Miejsca po prawej zostawiłem dokładnie tam, gdzie były. Zmieniłem tylko strzałki.
+    Tak wygląda zamiana dwóch wartości Vec. Wątek WAL ma teraz wektor wskazujący
+    alokację z pełnym rekordem A. Wspólny bufor przejął pusty wektor. Jeśli mieliśmy
+    tam czterdzieści albo czterdzieści tysięcy bajtów, zamiana nadal dotyczy samych
+    wektorów i ma stały koszt względem długości zawartości.
+
+    Ważne, żeby odróżnić tę operację od dwóch rzeczy, które robimy normalnie.
+    Po pierwsze, przyjęcie nowego rekordu kopiuje zakodowane bajty do bufora.
+    Po drugie, wątek WAL musi potem przekazać odebrane bajty systemowi plików.
+    Swap pozwala ominąć tylko dodatkowe kopiowanie zawartości w chwili oddania
+    bufora. Właśnie wtedy oba wektory są dostępne, a po zamianie wątek dyskowy
+    staje się jedynym właścicielem wektora z A.
+
+    W kodzie to jedna instrukcja pod blokadą. Za moment rozłożę, co dokładnie
+    kończy się pod blokadą i co może już pracować równolegle.}
+\end{frame}
+
+\begin{frame}{Po zamianie oba wątki znów mogą pracować}
+  \begin{diagram}{46}
+    \direction
+    \rowline{14}{Wątek WAL}
+    \rowline{34}{Producent}
+    \strip{36}{61}{14}{pale}{ink}{zamień Vec}
+    \strip{62}{121}{14}{accent}{white}{zapisz odebrane A do pliku}
+    \strip{122}{143}{14}{pale}{ink}{\code{clear()}}
+    \strip{43}{61}{34}{muted!17}{ink}{czeka}
+    \strip{62}{109}{34}{pale}{ink}{dopisuje do nowego bufora}
+    \draw[marker] (61.5,7)--(61.5,42);
+    \node[caption,anchor=west,fill=white] at (63,8) {blokada zwolniona};
+  \end{diagram}
+  \speaker{Jan}{9:45--12:20}{
+    Ustawmy to teraz na osi wykonania. Pod blokadą dochodzimy do zamiany wektorów.
+    Potem take wraca z informacją o końcu odebranych danych. Strażnik blokady
+    zostaje zwolniony przy wyjściu z funkcji. Dopiero wtedy zewnętrzna pętla
+    wątku WAL zaczyna zapisywać odebrany wektor do pliku. Nie przetrzymujemy
+    blokady bufora na czas tej operacji.
+
+    U dołu producent, który czekał na zwolnienie blokady, może dopisywać do
+    wspólnego wektora. Nawet jeśli plik jeszcze przez chwilę się zapisuje,
+    producent i wątek WAL korzystają już z różnych alokacji. Wykonanie zapisu
+    w pliku ma nadal swój koszt, ale nie jest on długością sekcji krytycznej
+    wspólnego bufora. Przy dopisaniu producent wciąż zajmuje blokadę i może
+    ponieść koszt powiększenia wektora. Tu nie chodzi więc o pozbycie się
+    wszystkich blokad, tylko o odsunięcie pracy dyskowej poza blokadę bufora.
+
+    Kiedy wątek WAL kończy zapis, czyści spare. To zmienia jego długość na zero.
+    Zwykle pamięć pozostaje do następnej zamiany. Kod ma też przypadek zmniejszenia
+    nadmiernie rozrośniętego bufora. Na następnej iteracji producent zdąży już
+    napełnić swój wektor, a wątek WAL ma znowu co zostawić mu w zamian.}
+\end{frame}
+
+\begin{frame}{Zlecenie rotacji zapamiętuje pozycję 140}
+  \kicker{Zapisano 100 bajtów. A czeka w buforze.}
+  \begin{diagram}{42}
+    \node[caption] at (55,5) {40 bajtów w buforze};
+    \recorda{35}{75}{17}
+    \cutline{7}{27}
+    \node[lane,align=left] at (82,17) {\code{cut\_at = Some(end)}\\\textbf{\code{end = 140}}};
+    \byteaxis{75}{135}{31}
+  \end{diagram}
+  \vspace{2mm}
+  \mutedtext{\code{end} to liczba bajtów dopisanych do dziennika w tym przebiegu procesu.}
+  \speaker{Jan}{12:20--15:00}{
+    Cofnijmy się o chwilę. W naszym przykładowym przebiegu wątek odebrał już wcześniej
+    sto bajtów. Do bufora dopisujemy czterdzieści bajtów rekordu A. Wektor zawiera
+    tylko ten nowy rekord, a koniec całego strumienia jest na pozycji sto
+    czterdzieści. To pozycja w strumieniu dziennika, często nazywana LSN.
+    Nie jest to indeks w obecnym wektorze. Nie jest to też numer bajtu w konkretnym
+    pliku WAL, bo po zmianie pliku nadal liczymy dalsze bajty tego samego strumienia
+    w tym przebiegu bazy.
+
+    W tej chwili baza zleca rotację. Mark cut bierze tę samą blokadę co append i
+    zapamiętuje bieżące end. Gdy producent dopisuje rekord, pod blokadą dodaje go
+    w całości oraz przesuwa end o jego długość. Zlecenie rotacji może więc nastąpić
+    przed dopisaniem albo po nim, a zapamiętana granica wypadnie między rekordami.
+    Nie zmieniamy od razu pliku. Budzimy wątek WAL, który później odbierze dane
+    i dokończy tę pracę.
+
+    Gdyby teraz jedyną zawartością wektora nadal było A, moglibyśmy bez kłopotu
+    oddać cały wektor. Między zaznaczeniem granicy a odebraniem danych jest jednak
+    miejsce na kolejne żądanie. Zatrzymuję przykład tuż po zapamiętaniu liczby
+    sto czterdzieści. Hubert pokaże, co stanie się, kiedy w tym miejscu producent
+    zdąży dopisać B.}
+\end{frame}
+
+\section{Granica w środku bufora}
+
+\begin{frame}{B dopisuje się po wyznaczeniu granicy}
+  \kicker{Stan w chwili wywołania \code{take()}}
+  \begin{diagram}{42}
+    \node[caption] at (55,6) {A było w buforze};
+    \node[caption] at (105,6) {B doszło w międzyczasie};
+    \recorda{35}{75}{19}
+    \recordb{75}{135}{19}
+    \cutline{10}{29}
+    \byteaxis{135}{135}{32}
+  \end{diagram}
+  \vspace{2mm}
+  \resultline{\code{cut\_at = 140}\enspace\quad \code{end = 200}\enspace\quad \code{len = 100}}
+  \speaker{Hubert}{15:00--17:00}{
+    Od tego momentu śledzimy trzy kroki. Najpierw A znajduje się w buforze,
+    a jego koniec to sto czterdzieści. Potem mark cut zapamiętuje tę liczbę
+    i budzi wątek WAL. Wreszcie producent uzyskuje blokadę i dopisuje
+    sześćdziesiąt bajtów rekordu B. Wątek WAL nie zdążył jeszcze w tym
+    przebiegu odebrać danych. Kiedy wchodzi do take, widzi A i B obok siebie.
+
+    Ostatnia pozycja end wynosi już dwieście, ale wcześniej zlecona granica
+    to wciąż sto czterdzieści. Jeśli oddamy cały wektor jak na poprzednich
+    slajdach, wątek spróbuje dopisać B do starego pliku. Zlecenie rotacji
+    miałoby wtedy inny skutek w zależności od tego, jak szybko obudził się
+    i dostał blokadę. Chcemy, żeby rozstrzygała zapamiętana pozycja.
+
+    W przykładzie plik nie osiąga dodatkowego limitu rozmiaru. Rozpatrujemy
+    tylko zmianę zamówioną przez mark cut. Na kolejnym slajdzie przeniosę
+    zapamiętaną współrzędną na początek aktualnego wektora.}
+\end{frame}
+
+\begin{frame}{Pozycja 140 wypada po 40 bajtach bufora}
+  \begin{diagram}{41}
+    \recorda{35}{75}{16}
+    \recordb{75}{135}{16}
+    \cutline{6}{26}
+    \byteaxis{135}{135}{28}
+    \node[caption,anchor=east] at (32,33.5) {w WAL};
+    \foreach \x/\n in {35/0,75/40,135/100}{
+      \node[caption] at (\x,41) {\n};
+    }
+    \node[caption,anchor=east] at (32,41) {w wektorze};
+  \end{diagram}
+  \vspace{5mm}
+  \centering
+  {\Large\bfseries $140 - (200 - 100) = 40$\par}
+  \vspace{2mm}
+  \mutedtext{granica WAL $-$ początek bufora $=$ indeks cięcia}
+  \speaker{Hubert}{17:00--19:20}{
+    Popatrzmy na dwie skale pod tym samym rysunkiem. Na górnej liczymy bajty w całym
+    strumieniu. U dołu liczymy tylko bajty, które nadal są we wspólnym wektorze.
+    Pierwszych stu bajtów w nim nie ma. Wątek WAL odebrał je wcześniej.
+    Teraz koniec strumienia to dwieście, a najnowszy ciąg w aktywnym buforze
+    ma długość sto. Początek tego ciągu to koniec minus jego długość,
+    więc znajdujemy pozycję sto.
+
+    Od pozycji granicy, czyli stu czterdziestu, odejmujemy początek bufora.
+    Dostajemy czterdzieści. To liczba bajtów, których szukamy od lewej krawędzi
+    naszego obecnego wektora. Przed tym indeksem są wszystkie bajty A.
+    Od tej pozycji zaczyna się B. Dlatego kod bierze przedział od zera do offsetu,
+    bez bajtu na prawej granicy. W tej notacji końce przedziałów są pozycjami
+    pomiędzy bajtami.
+
+    Wzór w kodzie wygląda dokładnie tak samo. Ma znaczenie kolejność pod blokadą.
+    Odczytujemy cut\_at, end i długość z jednego stanu, bez możliwości dopisania
+    danych w środku obliczenia. End to suma dopisanych bajtów i po odebraniu
+    porcji się nie cofa. Zmniejsza się długość bufora, więc początki obu skal
+    przesuwają się względem siebie.}
+\end{frame}
+
+\begin{frame}{W środku bufora wydzielamy tylko A}
+  \begin{diagram}{43}
+    \node[rowlabel] at (0,10) {\code{buf} przed};
+    \recorda{35}{75}{10}
+    \recordb{75}{135}{10}
+    \cutline{2}{17}
+    \node[rowlabel] at (0,26) {\code{spare} po};
+    \recorda{35}{75}{26}
+    \draw[flow] (55,15.5)--node[caption,right,fill=white]{kopia A}(55,20.5);
+    \node[rowlabel] at (0,42) {\code{buf} po};
+    \recordb{35}{95}{42}
+    \node[caption,anchor=west] at (99,42) {B na początku bufora};
+  \end{diagram}
+  \vspace{4mm}
+  \begin{center}
+    \codestep{spare.extend\_from\_slice(\&g.buf[..offset]);}
+    \codestep{g.buf.drain(..offset);}
+  \end{center}
+  \speaker{Hubert}{19:20--22:00}{
+    Gdy offset wypada w środku, swap przeniósłby za dużo. Wykonujemy dwie
+    operacje pod tą samą blokadą. Najpierw do wektora wątku WAL kopiujemy
+    czterdzieści bajtów z początku współdzielonego wektora. Spare był pusty,
+    więc teraz zawiera tylko A. Następnie usuwamy ten sam początek z g.buf.
+    B pozostaje we wspólnej alokacji, ale po usunięciu początku trzeba go
+    przesunąć. Na rysunku widać, że ta sama niebieska porcja jest teraz
+    przy lewej krawędzi. To inny koszt niż zamiana wektorów.
+
+    Przydatne jest rozróżnienie między pozycją B w strumieniu a jego położeniem
+    w pamięci. Przed usunięciem początku B było czterdzieści bajtów od początku
+    bufora. Teraz jest na indeksie zero. W obu przypadkach zaczyna się
+    jednak w pozycji sto czterdzieści w WAL. Gdy ponownie odejmiemy długość
+    bufora od end, dostaniemy dwieście minus sześćdziesiąt, czyli właśnie
+    sto czterdzieści.
+
+    Mamy zatem tańszą operację na całym wektorze i droższy przypadek podziału.
+    Kopiowanie przedrostka oraz przesunięcie pozostałych danych mogą wydłużyć
+    sekcję krytyczną. Kod wybiera tę drogę tylko przy granicy, której nie można
+    obsłużyć oddaniem całego wektora. Za chwilę zobaczymy też przypadek, w którym
+    początek do skopiowania ma długość zero.}
+\end{frame}
+
+\begin{frame}{Najpierw A do starego pliku, potem rotacja}
+  \begin{diagram}{43}
+    \node[box,minimum width=38mm] (a) at (21,14) {zapisz A\\do starego pliku};
+    \node[strong,minimum width=38mm] (cut) at (72,14) {rotacja\\\code{cut = true}};
+    \node[box,minimum width=40mm] (b) at (123,14) {kolejny obrót pętli\\B do nowego pliku};
+    \draw[flow] (a)--(cut);
+    \draw[flow] (cut)--(b);
+    \node[caption] at (21,33) {zapisana pozycja 140};
+    \node[caption] at (123,33) {zapisana pozycja 200};
+  \end{diagram}
+  \speaker{Hubert}{22:00--23:40}{
+    Take zwraca dwie informacje do pętli zapisującej. End wyniku to sto czterdzieści,
+    czyli koniec odebranej porcji, choć end całego bufora osiągnęło już dwieście.
+    Flaga cut mówi, że po obsłużeniu tej porcji należy zmienić plik.
+    Sama funkcja take przekazuje dane i zwalnia blokadę. Zapis i rotacja są
+    już poza tą blokadą.
+
+    Wątek zapisuje A i publikuje zapisaną pozycję sto czterdzieści. W następnym
+    kroku synchronizuje zamykany plik, otwiera kolejny i zgłasza numer zamkniętego
+    pliku. Potem pętla wraca do odbierania danych. B jest od początku w buforze,
+    lecz dopiero teraz może trafić do nowego pliku. W tym ilustracyjnym przebiegu
+    pętla odbiera samo B i zapisuje pozycję dwieście. W żywej bazie mogą już za nim
+    czekać następne rekordy. Najważniejsze jest to, że cała porcja odebrana po
+    rotacji trafia do kolejnego pliku.}
+\end{frame}
+
+\begin{frame}{Granica na końcu. Cały wektor należy do starego pliku.}
+  \begin{diagram}{36}
+    \recorda{35}{75}{13}
+    \cutline{4}{23}
+    \byteaxis{75}{135}{26}
+    \node[lane] at (83,13) {B jeszcze nie dotarło};
+  \end{diagram}
+  \vspace{4mm}
+  \resultline{$\texttt{offset} = \texttt{len} = 40$\enspace\quad \code{swap}, a potem rotacja}
+  \speaker{Hubert}{23:40--25:00}{
+    Zmienimy tylko kolejność dwóch operacji. Po zleceniu cięcia wątek WAL pierwszy
+    dostaje blokadę. B jeszcze nie zdążyło dołączyć, a obecny end nadal wynosi sto
+    czterdzieści. Bufor zawiera czterdzieści bajtów A. Wzór daje offset równy
+    długości wektora, czyli cała jego zawartość ma trafić do starego pliku.
+
+    Wracamy do zamiany wektorów z pierwszej połowy prezentacji.
+    Robimy swap, bo granica leży dokładnie przy prawej krawędzi bufora. B dostanie
+    pusty wektor i będzie mogło dopisać się, gdy wątek WAL już zapisuje A.
+    O tym, że po zapisaniu A trzeba wykonać rotację, nadal informuje flaga cut.
+    Zmiana kolejności wątków zmieniła sposób odebrania danych, ale zapis A i B
+    ma ten sam docelowy podział na pliki.}
+\end{frame}
+
+\begin{frame}{Granica na początku. Zmieniamy plik przed zapisem.}
+  \begin{diagram}{36}
+    \recordb{75}{135}{13}
+    \cutline{4}{23}
+    \draw[track] (75,26)--(135,26);
+    \foreach \x/\n in {75/140,135/200}{
+      \draw[muted] (\x,24.5)--(\x,27.5);
+      \node[caption] at (\x,31) {\n};
+    }
+    \node[caption,anchor=east] at (70,13) {A już odebrano wcześniej};
+  \end{diagram}
+  \vspace{4mm}
+  \resultline{$\texttt{offset} = 0$\enspace\quad pusty \code{spare} i \code{cut = true}}
+  \speaker{Hubert}{25:00--26:30}{
+    Jest jeszcze przebieg odwrotny. A już odebrano w poprzedniej iteracji,
+    a granicę wyznaczono wtedy, gdy współdzielony bufor był pusty. Wciąż
+    zapamiętujemy sto czterdzieści jako koniec A. Zanim nastąpi nowe odebranie,
+    B trafia do wektora. End wynosi dwieście, długość bufora sześćdziesiąt,
+    więc początek wektora i granica to ta sama pozycja. Offset wynosi zero.
+
+    Wektor spare pozostaje pusty i nie zapisujemy teraz żadnych bajtów do
+    starego pliku. Z pętli wiemy jednak, że cut jest prawdziwe. To wystarczy,
+    żeby zamknąć plik przed zapisaniem B. Jeśli po zleceniu cięcia nikt niczego
+    nie dopisze, bufor jest pusty i również otrzymamy informację o rotacji.
+    Gdy bufor jest pusty i nie zamówiono cięcia, take zwraca None i po prostu
+    nie ma pracy. Te dwa puste przypadki są dla pętli różnymi sytuacjami.}
+\end{frame}
+
+\begin{frame}{Rotacja wyznacza pliki, które można później usunąć}
+  \begin{diagram}{44}
+    \node[box,minimum width=48mm] (cut) at (28,9) {stary WAL zamknięty};
+    \node[box,minimum width=48mm] (data) at (28,33) {segment zatwierdzony};
+    \node[strong,minimum width=55mm] (rm) at (113,21) {można usunąć\\starsze pliki WAL};
+    \draw[flow] (cut.east)--(rm.north west);
+    \draw[flow] (data.east)--(rm.south west);
+  \end{diagram}
+  \speaker{Hubert}{26:30--28:00}{
+    Wątek WAL po zmianie pliku przekazuje bazie numer ostatniego zamkniętego pliku.
+    Ten numer pozwala wskazać dzienniki, które będzie można posprzątać. Samo
+    zamknięcie pliku to dopiero jeden z warunków. Drugi to prawidłowe zatwierdzenie
+    segmentu danych w ramach zrzutu. Jeśli zrzut się nie powiedzie, stary WAL
+    nadal jest potrzebny do odtworzenia danych.
+
+    Nie musimy zakładać, że zestaw próbek przejętych do segmentu pokrywa się
+    idealnie z zakresem jednego pliku WAL. Minimalny warunek bezpieczeństwa
+    dla sprzątania jest inny. Wpisy za wyznaczoną granicą nie mogą przypadkiem
+    trafić w zakres plików przeznaczonych do usunięcia. Mechanizm, który
+    śledziliśmy na dwóch rekordach, zostawia je po właściwej stronie granicy.
+    B zależy wtedy od kolejnego pliku. Ukończenie obu warunków pokazanych
+    na slajdzie dopiero otwiera drogę do skasowania starszych plików.}
+\end{frame}
+
+\begin{frame}{Po usunięciu starego pliku B nadal można odtworzyć}
+  \kicker{Dwa osobne sprawdzenia}
+  \begin{diagram}{42}
+    \stage{8}{Test repo}{A \enspace $\to$ \enspace rotacja \enspace $\to$ \enspace B \enspace $\to$ \enspace usunięcie starego pliku}{Po ponownym otwarciu WAL zostaje B.}
+    \stage{33}{Próba bufora}{B dopisuje się, zanim wątek odbierze A.}{Odebrano A. W buforze zostaje B.}
+  \end{diagram}
+  \speaker{Hubert}{28:00--29:20}{
+    W repozytorium jest test, w którym dopisujemy pierwszą próbkę, wykonujemy
+    rotację i dopiero potem dopisujemy drugą. Usuwamy stary plik, zamykamy
+    dziennik i otwieramy go ponownie. W odtworzonych danych nadal jest druga próbka.
+    Ten test potwierdza, że sprzątanie zostawia dane z kolejnego pliku.
+
+    Przeplot, który pokazaliśmy na środku prezentacji, wymaga innego sprawdzenia.
+    Na właściwym kodzie WalBuffer najpierw dodaliśmy A i zaznaczyliśmy granicę,
+    potem dodaliśmy B i dopiero wywołaliśmy take. Wyjęty wektor zawierał A,
+    a we wspólnym zostało B. Tak samo sprawdziliśmy granicę na początku i na końcu.
+    To próba funkcji z wymuszoną kolejnością wywołań. Test plików i próba bufora
+    potwierdzają różne etapy tej samej historii.}
+\end{frame}
+
+\begin{frame}{Dwa rekordy przechodzą przez jedną granicę}
+  \begin{diagram}{39}
+    \node[caption] at (55,6) {zamykany plik};
+    \node[caption] at (105,6) {kolejny plik};
+    \recorda{35}{75}{19}
+    \recordb{75}{135}{19}
+    \cutline{10}{29}
+    \byteaxis{135}{135}{32}
+  \end{diagram}
+  \vspace{4mm}
+  \resultline{Cały wektor możemy zamienić. Przy granicy w środku wybieramy tylko początek.}
+  \speaker{Hubert}{29:20--30:00}{
+    Wracamy do tego samego rysunku, od którego zaczęliśmy. Kiedy wszystkie
+    bajty mogą trafić do jednego pliku, take oddaje wątkowi cały wektor.
+    Kiedy w tym samym buforze zdążyło pojawić się B po wyznaczeniu granicy,
+    oddajemy tylko początek. W obu przebiegach zapamiętana pozycja pozwala
+    zamknąć stary plik dokładnie przed B. I to jest cała rola tej funkcji
+    w naszym przykładzie.}
+\end{frame}
+
+\appendix
+\setbeamertemplate{footline}{}
+
+\begin{frame}[noframenumbering,fragile]{Pełne \code{WalBuffer::take()}}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{.49\linewidth}
+\scriptsize
+\begin{verbatim}
+pub fn take(&self, spare: &mut Vec<u8>)
+    -> Option<Taken>
+{
+    let mut g = self.inner.lock().unwrap();
+
+    let Some(cut_at) = g.cut_at.take() else {
+        if g.buf.is_empty() {
+            return None;
+        }
+        mem::swap(&mut g.buf, spare);
+        return Some(Taken {
+            end: Lsn(g.end),
+            cut: false,
+        });
+    };
+\end{verbatim}
+\end{column}
+\begin{column}{.49\linewidth}
+\scriptsize
+\begin{verbatim}
+    let len = g.buf.len();
+    let offset =
+        (cut_at - (g.end - len as u64))
+            as usize;
+
+    if offset == len {
+        mem::swap(&mut g.buf, spare);
+    } else {
+        spare.extend_from_slice(
+            &g.buf[..offset]);
+        g.buf.drain(..offset);
+    }
+
+    Some(Taken {
+        end: Lsn(cut_at),
+        cut: true,
+    })
+}
+\end{verbatim}
+\end{column}
+\end{columns}
+  \backup{pełna funkcja}{
+    Kod z \code{src/engine/disk/wal/buffer.rs}. Podział na kolumny i zawinięcia wierszy
+    służą czytelności. Strażnik g żyje do wyjścia z funkcji. Od tego momentu pętla
+    może zapisywać dane do pliku poza blokadą.}
+\end{frame}
+
+\begin{frame}[noframenumbering]{Wynik próby trzech położeń granicy}
+  \mutedtext{Sprawdzenie właściwego \code{WalBuffer} z ustaloną kolejnością wywołań.}
+  \vspace{3mm}
+  \small
+  \begin{tabular}{@{}L{.27\linewidth}L{.30\linewidth}L{.36\linewidth}@{}}
+    \toprule
+    \textbf{Położenie cięcia} & \textbf{Odebrano} & \textbf{Zostało w buforze} \\
+    \midrule
+    W środku & 40 B rekordu A & 60 B rekordu B \\
+    Na początku & 0 B & pełna nowa porcja \\
+    Na końcu & cała porcja przez \code{swap} & 0 B \\
+    \bottomrule
+  \end{tabular}
+  \backup{próba funkcji}{
+    Przebieg środkowy zaczyna się po wcześniejszym odebraniu stu bajtów.
+    Dopisujemy czterdzieści bajtów A, zaznaczamy granicę, dopisujemy sześćdziesiąt
+    bajtów B i dopiero wtedy odbieramy porcję. Próba porównuje zawartość obu wektorów
+    oraz pozycję zgłoszoną w Taken. Oddzielny test repozytorium sprawdza,
+    czy po rotacji i usunięciu starszego pliku nadal można odtworzyć B.}
+\end{frame}
+
+\begin{frame}[noframenumbering]{Miejsca w kodzie}
+  \small
+  \begin{tabular}{@{}L{.48\linewidth}L{.46\linewidth}@{}}
+    \toprule
+    \textbf{Miejsce w projekcie} & \textbf{Zachowanie} \\
+    \midrule
+    \code{src/engine/disk/wal/buffer.rs} & dopisanie, granica i odebranie bajtów \\
+    \code{src/engine/disk/wal/flusher.rs} & zapis odebranej porcji i rotacja \\
+    \code{src/engine/db.rs} & zrzut segmentu i usunięcie starszego WAL \\
+    \code{src/engine/disk/wal/tests.rs} & test rotacji i ponownego odtworzenia \\
+    \bottomrule
+  \end{tabular}
+  \vspace{4mm}
+  \mutedtext{Test \code{cut\_and\_remove\_drop\_only\_what\_came\_before}}
+  \backup{odniesienia do kodu}{
+    W teście repozytorium cut jest synchronicznym oczekiwaniem na zmianę pliku.
+    Drugi zapis przychodzi już po rotacji. Przykład B dopisanego przed take jest
+    odrębnym, deterministycznym sprawdzeniem bufora.}
+\end{frame}
+\end{document}

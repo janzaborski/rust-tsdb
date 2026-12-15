@@ -1,0 +1,970 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[polish]{babel}
+\usepackage{lmodern,booktabs,array,colortbl,tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\definecolor{ink}{HTML}{142D42}
+\definecolor{accent}{HTML}{007F83}
+\definecolor{muted}{HTML}{536778}
+\definecolor{pale}{HTML}{EAF5F4}
+\setbeamercolor{normal text}{fg=ink,bg=white}
+\setbeamercolor{structure}{fg=accent}
+\setbeamercolor{frametitle}{fg=ink}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{headline}{}
+\setbeamersize{text margin left=8mm,text margin right=8mm}
+\setbeamertemplate{frametitle}{\vspace{3mm}\insertframetitle\par\vspace{1mm}}
+\newcommand{\slidenumber}{\insertframenumber}
+\setbeamertemplate{footline}{%
+  \hspace{8mm}\textcolor{muted}{\scriptsize\insertsectionhead}%
+  \hfill\textcolor{muted}{\scriptsize\slidenumber}\hspace{8mm}\vspace{3mm}}
+
+% W docs/seminarium: latexmk -pdf prezentacja2-historia.tex
+% Notatki: latexmk -pdf -usepretex='\def\notatki{1}' -jobname=notatki2-historia prezentacja2-historia.tex
+\ifdefined\notatki
+  \setbeameroption{show only notes}
+  \setbeamercolor{note title}{fg=ink,bg=pale}
+  \setbeamercolor{note page}{fg=ink,bg=white}
+  \setbeamerfont{note page}{size=\normalsize}
+\fi
+\graphicspath{{./}{docs/seminarium/}}
+\title{Jak starzeją się dane w naszej bazie}
+\author{Jan Zaborski i Hubert Błonowski}
+\hypersetup{pdftitle={Jak starzeją się dane w naszej bazie},
+  pdfauthor={Jan Zaborski, Hubert Błonowski}}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\hi}[1]{\textbf{\textcolor{accent}{#1}}}
+\newcommand{\mutedline}[1]{{\small\color{muted}#1\par}}
+\newcommand{\callout}[1]{\par\smallskip{\setlength{\fboxsep}{5pt}%
+  \colorbox{pale}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{#1}}}}
+\newcommand{\speaker}[3]{\note{\hi{#1\enspace #2}\par\medskip#3}}
+\newcommand{\sectioncard}[5]{%
+  \begin{frame}[plain]
+    \begin{columns}[c,onlytextwidth]
+      \begin{column}{.48\linewidth}
+        {\color{accent}\rule{17mm}{1pt}}\par\vspace{2mm}
+        {\fontsize{26}{31}\selectfont\bfseries #1\par}
+      \end{column}
+      \begin{column}{.48\linewidth}
+        {\Large\raggedright #2\par}
+      \end{column}
+    \end{columns}
+    \speaker{#3}{#4}{#5}
+  \end{frame}}
+\newcommand{\backup}[1]{\note{\hi{Dodatek}\par\medskip#1}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\tikzset{
+  box/.style={draw=accent,fill=pale,rounded corners=2pt,align=center,
+    minimum height=9mm,inner sep=2pt,font=\small},
+  ghost/.style={box,draw=muted!55,fill=white},
+  active/.style={box,fill=accent,text=white,font=\small\bfseries},
+  lab/.style={font=\small,align=center,inner sep=1pt},
+  sub/.style={lab,font=\footnotesize,text=muted},
+  flow/.style={-{Stealth[length=2mm]},thick,accent},
+  axis/.style={-{Stealth[length=2mm]},muted,thick},
+  cut/.style={ink,densely dashed,thick},
+  peak/.style={circle,fill=accent,draw=white,line width=.6pt,minimum size=4.2mm,inner sep=0pt},
+  point/.style={circle,fill=ink,minimum size=2mm,inner sep=0pt},
+}
+\newenvironment{diagram}[1]{%
+  \par\centering\begin{tikzpicture}[x=.98mm,y=-1mm]
+  \path[use as bounding box] (0,0) rectangle (144,#1);
+}{\end{tikzpicture}\par}
+\newcommand{\tile}[7]{%
+  \path[draw=#4,fill=#5,rounded corners=1pt] (#1,{#3-5}) rectangle (#2,{#3+5});
+  \node[lab,text=#6] at ({(#1+#2)/2},#3) {#7};}
+\newcommand{\plain}[4]{\tile{#1}{#2}{#3}{muted!50}{white}{ink}{#4}}
+\newcommand{\soft}[4]{\tile{#1}{#2}{#3}{accent!50}{pale}{ink}{#4}}
+\newcommand{\solid}[4]{\tile{#1}{#2}{#3}{accent}{accent}{white}{#4}}
+\newcommand{\boundary}[3]{\draw[cut] (#1,#2)--(#1,#3);}
+\newcommand{\cpuseries}{\code{cpu\_usage\_percent\{host="backup-01"\}}}
+\newcommand{\rawplot}{%
+  \draw[axis] (13,46)--(140,46);
+  \draw[axis] (13,46)--(13,5);
+  \node[sub,anchor=south west] at (13,5) {CPU [\%]};
+  \draw[accent!65,thin] (13,12)--(137,12);
+  \draw[muted!25,thin] (13,40)--(137,40);
+  \node[sub,anchor=east] at (11,12) {90};
+  \node[sub,anchor=east] at (11,40) {10};
+  \foreach \x/\y in {23/40,39/40,108/40,130/22}
+    \node[point] at (\x,\y) {};
+  \node[peak] at (86,12) {};
+  \foreach \x/\t in {23/00,39/10,86/40,108/50,130/00}
+    \node[sub] at (\x,51) {\t};
+  \node[sub] at (62,58) {sekundy po 10:00};
+  \node[sub] at (129,58) {10:01};}
+\newcommand{\marginaxis}{%
+  \draw[axis] (4,31)--(141,31);
+  \boundary{74}{9}{34}
+  \node[lab] at (74,5) {granica retencji};
+  \node[sub] at (30,38) {wcześniejsze pomiary};
+  \node[sub] at (113,38) {pomiary nadal ważne};}
+
+\begin{document}
+
+\begin{frame}[plain]
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.62\linewidth}
+      {\color{accent}\large Seminarium dyplomowe II\par}
+      \vspace{3mm}
+      {\fontsize{20}{24}\selectfont\bfseries
+       Implementacja bazy danych\\
+       szeregów czasowych\\
+       w języku Rust\par}
+      \vspace{3mm}
+      {\large Jak starzeją się dane w naszej bazie\par}
+      \vspace{2mm}
+      \mutedline{\insertauthor}
+    \end{column}
+    \begin{column}{.33\linewidth}
+      \centering\includegraphics[width=\linewidth]{mini-tsdb-crab.png}
+    \end{column}
+  \end{columns}
+  \vspace{4mm}
+  \hi{Spis treści}\par\smallskip
+  \renewcommand{\arraystretch}{1.35}
+  \begin{tabular}{@{}L{.48\linewidth}@{\hspace{3mm}}L{.48\linewidth}@{}}
+    \hi{1}\enspace Retencja & \hi{2}\enspace Downsampling \\
+    \hi{3}\enspace Próbki poza kolejnością & \hi{4}\enspace Kompakcja
+  \end{tabular}
+  \speaker{Jan}{0:00--0:20}{
+    Pokażemy cztery rozszerzenia projektowane dla naszej bazy szeregów
+    czasowych. Wszystkie przejdziemy na historii jednego hosta. Zaczniemy
+    od retencji i podsumowań minutowych, a potem zajmiemy się spóźnionymi
+    próbkami i scalaniem segmentów.}
+\end{frame}
+
+\section{Retencja}
+
+\sectioncard{Retencja}{Reguła określająca, jak długo baza przechowuje dane i kiedy może je usunąć.}{Jan}{0:20--0:30}{
+  Zaczniemy od decyzji, przez ile dni trzymamy surowe pomiary i kiedy możemy
+  odzyskać miejsce na dysku.}
+
+\begin{frame}{Po ósmym dniu nadal mamy dane z pierwszego}
+  \cpuseries\par\medskip
+  \begin{diagram}{34}
+    \foreach \x [count=\dzien] in {12,29,...,131}{
+      \soft{\x-7}{\x+7}{16}{\dzien}
+    }
+    \draw[ink,thick] (5,9)--(19,9);
+    \node[sub,anchor=west] at (5,4) {dane z pierwszego dnia wciąż zajmują miejsce};
+    \draw[axis] (5,26)--(138,26);
+    \node[sub,anchor=east] at (138,31) {dzień};
+  \end{diagram}
+  \callout{Jedna próbka na sekundę daje \hi{86\,400 próbek dziennie} na serię.
+    W naszym przykładzie zachowujemy surowe pomiary z ostatnich siedmiu dni.}
+  \speaker{Jan}{0:30--1:05}{
+    Zbieramy obciążenie CPU hosta backup-01. Przy próbce co sekundę mamy
+    ponad 86 tysięcy wpisów dziennie z jednej serii. Ósmego dnia nadal
+    zbieramy pomiary, a dane z pierwszego dnia wciąż zajmują miejsce.
+    Chcemy móc odtworzyć pojedyncze pomiary z ostatnich siedmiu dni.
+    Zobaczmy, co z tego wynika, gdy fizyczną jednostką zapisu jest plik.}
+\end{frame}
+
+\begin{frame}{Granica siedmiu dni przecina plik}
+  \begin{diagram}{50}
+    \marginaxis
+    \plain{6}{51}{20}{\code{A.seg}}
+    \soft{56}{96}{20}{\code{B.seg}}
+    \solid{101}{137}{20}{\code{C.seg}}
+    \node[sub] at (74,46) {próbka dokładnie na granicy jest jeszcze ważna};
+  \end{diagram}
+  \callout{\hi{A} można usunąć w całości. \hi{B} zawiera jeszcze ważne próbki, więc zostaje na dysku razem z \hi{C}.}
+  \speaker{Jan}{1:05--2:05}{
+    Przesuwamy aktualny czas tak, że pionowa kreska wypada między próbkami w pliku B.
+    To jest granica liczona od czasu pomiaru. Wszystko na lewo jest starsze niż siedem dni.
+    Na prawo są próbki, do których użytkownik wciąż ma mieć dostęp, a próbkę znajdującą
+    się dokładnie na granicy też zaliczamy do ważnych.
+
+    Plik A można wycofać jako całość. Spróbujmy zrobić to samo z B. Razem z jego lewą
+    częścią usunęlibyśmy pomiary, które nadal obiecujemy zwracać. Dlatego dla każdego pliku
+    potrzebujemy odpowiedzi, czy wygasła nawet jego najnowsza próbka. C ma same świeże
+    pomiary i pozostaje dostępny.}
+\end{frame}
+
+\begin{frame}{Wystarczy znać ostatni pomiar w każdym bloku}
+  \begin{diagram}{55}
+    \plain{3}{33}{10}{nagłówek}
+    \solid{35}{85}{10}{katalog bloków}
+    \plain{87}{141}{10}{dane bloków}
+    \draw[flow] (60,16)--(60,22);
+    \node[sub,anchor=west] at (10,27) {seria};
+    \node[sub] at (61,27) {zakres pomiarów};
+    \node[sub] at (117,27) {pozostałe pola};
+    \node[lab,anchor=west] at (10,35) {CPU};
+    \node[lab] at (61,35) {09:59:50–\hi{10:00:10}};
+    \node[sub] at (117,35) {offset, liczba próbek, CRC};
+    \node[lab,anchor=west] at (10,43) {RAM};
+    \node[lab] at (61,43) {09:59:55–\hi{10:00:15}};
+    \node[sub] at (117,43) {offset, liczba próbek, CRC};
+    \node[lab] at (72,52) {\code{max\_ts(B.seg)} = \hi{10:00:15}};
+  \end{diagram}
+  \callout{Do wyznaczenia końca segmentu odczytujemy sam katalog. \code{Offset} to pozycja początku bloku liczona od początku pliku.}
+  \speaker{Jan}{2:05--3:10}{
+    Wraca układ segmentu z pierwszego seminarium. Na potrzeby projektu mamy
+    nagłówek, katalog i dane bloków. Wpis katalogu kojarzy serię z jej zakresem
+    czasu, pozycją w pliku, liczbą próbek i sumą kontrolną. Na tym slajdzie potrzebujemy
+    końców zakresów. Tutaj CPU kończy się o dziesiątej i dziesięć sekund, a RAM pięć
+    sekund później. Ostatni pomiar w całym B jest więc z 10:00:15.
+
+    Te metadane odczytujemy z katalogu, bez dekodowania próbek. Datę pliku łatwo
+    byłoby źle zinterpretować. Po przepisaniu starego segmentu system plików widzi
+    nowy plik, ale czasy pomiarów pozostają takie same. Kolumnę z offsetem wykorzystamy
+    przy odczycie, kiedy będzie trzeba znaleźć konkretny blok.}
+\end{frame}
+
+\begin{frame}{Najstarsze końce plików są obok siebie}
+  \begin{diagram}{48}
+    \node[sub,anchor=west] at (4,5) {\code{BTreeMap<(max\_ts, segment\_id), SegmentMeta>}};
+    \plain{4}{44}{19}{A · 09:59:40}
+    \solid{52}{92}{19}{B · 10:00:15}
+    \soft{100}{140}{19}{C · 10:01:00}
+    \draw[flow] (44,19)--(52,19);
+    \draw[flow] (72,25)--(72,34);
+    \node[lab] at (24,40) {wycofaj A};
+    \node[lab] at (72,40) {zatrzymaj się na B};
+    \node[sub] at (120,40) {C kończy się później};
+  \end{diagram}
+  \callout{Przy granicy \hi{10:00:00} warunek usunięcia pliku to \(\code{max\_ts} < \text{granica}\).}
+  \speaker{Jan}{3:10--4:15}{
+    Budujemy w pamięci uporządkowaną mapę metadanych. Kluczem jest para: największy
+    timestamp próbki i identyfikator segmentu. Drugi element pozwala rozróżnić dwa
+    pliki o tym samym czasie końcowym. Po uruchomieniu bazy zasilamy mapę z katalogów
+    aktywnych plików, a potem aktualizujemy przy publikowaniu lub wycofywaniu segmentów.
+
+    Przy sprzątaniu zaczynamy od najmniejszego klucza. A kończy się przed granicą,
+    więc możemy go wycofać. B kończy się później, więc zatrzymujemy się na B.
+    Wszystkie dalsze końce są co najmniej tak późne. Nie trzeba otwierać C ani
+    skanować próbek. Przy równości z granicą również się zatrzymamy.}
+\end{frame}
+
+\begin{frame}{Wygasłe próbki znikają z wyniku przed plikiem}
+  \begin{diagram}{48}
+    \node[lab,anchor=west] at (5,8) {Plik \code{B.seg}};
+    \plain{35}{72}{8}{starsza część}
+    \soft{74}{136}{8}{ważna część}
+    \boundary{73}{2}{37}
+    \node[lab,anchor=west] at (5,26) {Odczyt surowy};
+    \solid{74}{136}{26}{zwraca ważną część}
+    \node[sub] at (104,41) {granica przesuwa się w prawo w miarę upływu czasu};
+  \end{diagram}
+  \callout{Przy granicy 10:00:00 zakres 09:59:50–10:00:10 obcinamy do \hi{10:00:00–10:00:10}.
+    Miejsce zajęte przez \code{B.seg} odzyskamy po wygaśnięciu ostatniej próbki w pliku.}
+  \speaker{Jan}{4:15--5:20}{
+    Dla zapytania i dla dysku są to dwa różne zdarzenia. Odczyt surowy zaczyna się
+    od zatwierdzonej granicy. Jeśli zapytanie obejmuje początek B, mechanizm odczytu
+    pomija starszą część. Plik nadal istnieje i nadal zajmuje miejsce. Kiedy granica
+    przesunie się za ostatni timestamp B, możemy wycofać cały plik.
+
+    Można by przepisywać pozostałą część B przy każdym drobnym przesunięciu granicy.
+    Musielibyśmy wtedy odczytać stare bloki, ponownie je zapisać i opublikować nowy
+    segment. W naszym projekcie wolimy odzyskiwać miejsce porcjami. Ceną jest to,
+    że część wygasłych danych pozostaje przez pewien czas fizycznie w pliku.
+    Takie zachowanie możemy jasno wyjaśnić osobie patrzącej na rozmiar katalogu.}
+\end{frame}
+
+\begin{frame}{Podsumowanie decyduje, kiedy można wycofać oryginał}
+  \begin{diagram}{50}
+    \draw[axis] (4,38)--(141,38);
+    \boundary{44}{10}{39}
+    \boundary{102}{10}{39}
+    \node[lab] at (44,5) {granica zatwierdzona};
+    \node[lab] at (102,5) {cel 7 dni};
+    \soft{6}{42}{25}{podsumowania}
+    \solid{46}{100}{25}{surowe jeszcze potrzebne}
+    \plain{104}{139}{25}{surowe}
+    \node[sub] at (73,46) {czas pomiaru};
+  \end{diagram}
+  \callout{\hi{Cel} wynika z zegara. \hi{Granica zatwierdzona} przesuwa się dopiero po trwałym zapisaniu podsumowań dla wszystkich poprzednich minut, w których były dane.}
+  \speaker{Jan}{5:20--6:15}{
+    Gdybyśmy przesuwali granicę tylko według zegara, zadanie sprzątające mogłoby
+    usunąć pomiary przed przygotowaniem historii minutowej. Wprowadzamy więc dwa
+    znaczniki. Prawy to cel siedmiu dni, zaokrąglony w dół do początku minuty.
+    Lewy to pozycja, do której mamy już zapisane podsumowania i możemy przełączyć
+    odczyt. Na prawo od lewego znacznika źródłem są surowe próbki.
+
+    Przy sprawnym zadaniu te znaczniki mogą się spotkać. Gdy przetwarzanie się
+    spóźnia, obszar między nimi nadal czytamy z danych surowych. Dla dysku jest
+    to koszt zachowania ciągłości wykresu.}
+\end{frame}
+
+\begin{frame}{Po błędzie zapisu wracamy do tego samego okna}
+  \begin{diagram}{39}
+    \node[box,minimum width=35mm] (a) at (21,15) {policz minutę};
+    \node[box,minimum width=40mm] (b) at (72,15) {utrwal podsumowanie};
+    \node[active,minimum width=36mm] (c) at (124,15) {przesuń granicę};
+    \draw[flow] (a)--(b);
+    \draw[flow] (b)--(c);
+    \draw[ink,dashed,->] (72,21)--(72,29)--(21,29)--(21,21);
+    \node[sub] at (52,35) {błąd zapisu · ponawiamy};
+  \end{diagram}
+  \callout{Po zatwierdzeniu podsumowania możemy sprawdzić, które surowe pliki już w całości wygasły.}
+  \speaker{Jan}{6:15--7:00}{
+    Najpierw przygotowujemy podsumowanie z pełnego widoku zaakceptowanych próbek.
+    Potem utrwalamy wynik i zatwierdzamy go razem z nową granicą w katalogu
+    aktywnych plików. Dopiero wtedy retencja może wycofać surowe segmenty, które
+    w całości znalazły się przed tą granicą.
+
+    Jeśli zapis się nie powiedzie, poprzedni widok nadal obowiązuje. To samo okno
+    możemy policzyć ponownie. Potrzebujemy teraz zdefiniować, co dokładnie
+    przechowujemy z każdej takiej minuty. Zobaczymy, ile trzeba zapisać, żeby
+    wykres po trzech tygodniach wciąż pokazał ważne zdarzenie.}
+\end{frame}
+
+\section{Downsampling}
+
+\sectioncard{Downsampling}{Zastępujemy pojedyncze pomiary podsumowaniami z dłuższych okien, na przykład minutowym maksimum.}{Jan}{7:00--7:10}{
+  Wiemy już, kiedy możemy zwolnić plik. Teraz ustalmy, co warto z niego
+  zachować, żeby później nadal odczytać historię CPU.}
+
+\begin{frame}{Po trzech tygodniach wystarczy rzadszy wykres}
+  \begin{diagram}{55}
+    \node[lab,anchor=west] at (5,6) {Diagnoza tuż po skoku};
+    \draw[axis] (7,24)--(137,24);
+    \foreach \x in {12,20,...,132}{\node[point] at (\x,18) {};}
+    \node[sub,anchor=east] at (138,7) {pomiary co sekundę};
+    \node[lab,anchor=west] at (5,34) {Przegląd historii po 21 dniach};
+    \draw[axis] (7,52)--(137,52);
+    \foreach \x in {12,52,92,132}{\node[peak] at (\x,46) {};}
+    \node[sub,anchor=east] at (138,35) {jedno podsumowanie na minutę};
+  \end{diagram}
+  \callout{\hi{Downsampling} zapisuje podsumowania dłuższych okien. W tym projekcie trzymamy je przez 30 dni.}
+  \speaker{Jan}{7:10--7:55}{
+    Dzisiaj możemy potrzebować odpowiedzi, co działo się między 10:00:40 a
+    10:00:50. Po trzech tygodniach częściej przeglądamy historię z wielu dni i
+    szukamy okresów obciążenia. Do tej pracy chcemy mieć minutowe podsumowania,
+    które można odczytać bez wracania do każdej próbki z osobna.
+
+    Downsampling to zapis danych w niższej rozdzielczości. Tutaj podsumowanie
+    obejmuje całą minutę. Każda kropka na dolnym wierszu opisuje zestaw pomiarów.
+    Ponieważ po tygodniu znikną oryginały, musimy zawczasu ustalić, jakie pytania
+    później zadamy minutowemu rekordowi.}
+\end{frame}
+
+\begin{frame}{Średnia 30\% mieści w sobie skok do 90\%}
+  \begin{diagram}{62}
+    \rawplot
+    \draw[cut] (13,33)--(118,33);
+    \node[sub,anchor=west,fill=white] at (29,30) {średnia pierwszej minuty · 30\%};
+    \node[lab,anchor=west] at (90,10) {\hi{90\%}};
+    \boundary{119}{8}{47}
+  \end{diagram}
+  \mutedline{Każda kropka to odebrany pomiar. Pomiędzy kropkami wartość CPU jest nieznana.}
+  \speaker{Jan}{7:55--8:55}{
+    Przybliżamy jeden fragment szeregu. Czasy na dole to sekundy po 10:00.
+    W pierwszej minucie do bazy trafiły cztery wartości: 10, 10, 90 i 10.
+    Kropki oznaczają odebrane pomiary. Przerwy między nimi nie mówią, jaki
+    dokładnie był CPU w każdej brakującej sekundzie.
+
+    Jeśli w zapisie minutowym zostawimy wyłącznie średnią, dla pierwszej minuty
+    pokażemy 30 procent. Po trzech tygodniach potrzebujemy odpowiedzieć również
+    na pytanie o szczyt. Z samej średniej nie da się odzyskać 90 procent.
+    Zachowamy więc maksimum, a jeżeli chcemy też oglądać najniższe obciążenie
+    w oknie, zapisujemy minimum.}
+\end{frame}
+
+\begin{frame}{Dwie minuty mogą zawierać różną liczbę próbek}
+  \begin{diagram}{50}
+    \node[sub] at (36,7) {10:00–10:01};
+    \node[sub] at (108,7) {10:01–10:02};
+    \soft{4}{68}{18}{10 \quad 10 \quad \hi{90} \quad 10}
+    \soft{76}{140}{18}{60}
+    \node[lab] at (36,31) {4 próbki · suma 120};
+    \node[lab] at (108,31) {1 próbka · suma 60};
+    \node[sub] at (36,43) {średnia 30\%};
+    \node[sub] at (108,43) {średnia 60\%};
+  \end{diagram}
+  \callout{Po zgubieniu informacji o liczebności jedna próbka z drugiej minuty dostałaby taką samą wagę jak cztery próbki z pierwszej.}
+  \speaker{Jan}{8:55--9:50}{
+    W drugiej minucie trafia do nas jeden pomiar o wartości 60 procent.
+    W pierwszej mamy cztery pomiary. To realistyczna sytuacja diagnostyczna:
+    część próbek nie przychodzi i okna mają różną liczebność. Załóżmy, że za
+    trzy tygodnie chcemy wyliczyć średnią dla obu minut naraz.
+
+    Jeśli zachowaliśmy same średnie, mamy dwie liczby: 30 i 60. Traktując je
+    jednakowo, dajemy jednej próbce z drugiej minuty taki sam wpływ jak czterem
+    próbkom z pierwszej. Do średniej wszystkich pomiarów potrzebujemy zachować
+    informację o tym, ile pomiarów weszło do każdego okna.}
+\end{frame}
+
+\begin{frame}{Suma i liczba próbek zachowują właściwe wagi}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.46\linewidth}
+      \centering
+      \mutedline{Średnia wartości z dwóch minut}
+      \[\frac{30+60}{2} = 45\%\]
+    \end{column}
+    \begin{column}{.50\linewidth}
+      \centering
+      \mutedline{Średnia pięciu pomiarów}
+      \[\frac{120+60}{4+1} = \textcolor{accent}{\mathbf{36\%}}\]
+    \end{column}
+  \end{columns}
+  \medskip
+  \callout{Łącząc okna, dodajemy \code{sum} i \code{count}. Z zapisanych \code{min} i \code{max} wybieramy skrajne wartości.}
+  \speaker{Jan}{9:50--10:55}{
+    Obie liczby na slajdzie odpowiadają na różne pytania. Po lewej pytamy
+    o średnią dwóch średnich. Po prawej odtwarzamy średnią poszczególnych próbek,
+    dokładnie tę, którą chcemy liczyć dla tych danych. Z pięciu wartości mamy
+    w sumie 180, co po podzieleniu daje 36 procent.
+
+    Dlatego rekord minutowy zawiera sumę i liczbę pomiarów, a średnia powstaje
+    dopiero w odpowiedzi. Minima i maksima da się połączyć podobnie: z minimów
+    wybieramy najmniejsze, z maksimów największe. W przykładzie maksimum dwóch
+    minut wynosi nadal 90 procent. W rzeczywistej arytmetyce zmiennoprzecinkowej
+    kolejność sumowania może wpłynąć na zaokrąglenie wyniku.}
+\end{frame}
+
+\begin{frame}{Każda próbka należy do jednego okna}
+  \begin{diagram}{51}
+    \soft{5}{108}{11}{[10:00, 10:01)}
+    \soft{110}{139}{11}{[10:01, 10:02)}
+    \foreach \x/\t/\v in {15/10:00:00/10,38/10:00:10/10,65/10:00:40/90,92/10:00:50/10,122/10:01:00/60}{
+      \node[sub] at (\x,25) {\t};
+      \node[lab] at (\x,33) {\v};
+    }
+    \boundary{109}{4}{38}
+    \node[lab] at (53,46) {\code{count=4, sum=120, min=10, max=90}};
+    \node[sub] at (123,46) {nowe okno};
+  \end{diagram}
+  \callout{Przechodzimy po próbkach raz. Po zmianie minuty zapisujemy podsumowanie i zaczynamy liczyć kolejne okno.}
+  \speaker{Jan}{10:55--12:05}{
+    Zdejmujemy wyniki z wykresu i zapisujemy je w kolejności czasu. Okno jest
+    domknięte z lewej i otwarte z prawej: 10:00:00 należy do pierwszej minuty,
+    a dokładnie 10:01:00 już do następnej. Dzięki tej regule żadna próbka
+    z granicy nie trafi do dwóch rekordów.
+
+    Algorytm potrzebuje jednego aktywnego zestawu czterech wartości. Przy
+    każdej próbce aktualizuje licznik, sumę, minimum i maksimum. Gdy dochodzi
+    do następnego okna, odkłada poprzedni rekord i zeruje stan dla nowego.
+    Puste minuty nie tworzą rekordu. Przechodzimy raz po pomiarach. Dane
+    z kilku plików muszą wcześniej dotrzeć do tego kroku w kolejności
+    timestampów, co pokaże druga połowa wystąpienia.}
+\end{frame}
+
+\begin{frame}{Surowe i minutowe rekordy mają osobne segmenty}
+  \begin{diagram}{59}
+    \node[lab,anchor=west] at (3,10) {\code{Raw}};
+    \plain{26}{50}{10}{nagłówek}
+    \plain{52}{77}{10}{katalog}
+    \soft{79}{140}{10}{\code{timestamp}, \code{value}}
+    \node[sub,anchor=west] at (79,20) {16 bajtów na pomiar};
+    \node[lab,anchor=west] at (3,34) {\code{Rollup1m}};
+    \plain{26}{50}{34}{nagłówek}
+    \plain{52}{77}{34}{katalog}
+    \solid{79}{140}{34}{\shortstack{\code{minute\_start, count, sum}\\\code{min, max}}}
+    \node[sub,anchor=west] at (79,44) {jeden rekord na niepustą minutę};
+    \node[sub,anchor=west] at (3,54) {rodzaj segmentu w wersjonowanym nagłówku};
+  \end{diagram}
+  \mutedline{Katalog liczy zapisane minuty. Pole \code{count} w rekordzie minutowym liczy pomiary z tej minuty.}
+  \speaker{Jan}{12:05--13:05}{
+    Format z pierwszego seminarium przewiduje w surowym bloku 16 bajtów na
+    rekord: osiem na timestamp i osiem na wartość. Teraz rozszerzamy nagłówek
+    o rodzaj całego pliku. Zostawiamy układ nagłówek, katalog, bloki. Czytnik,
+    po rozpoznaniu wersji i rodzaju segmentu, wie, czy po offsecie odczytywać
+    surowe pary, czy rekordy minutowe z pięcioma polami.
+
+    Warto rozróżnić dwie liczby. Liczba rekordów w katalogu mówi, ile minut
+    zapisano w danym bloku podsumowań. Pole count w jednym rekordzie mówi,
+    ile surowych pomiarów weszło do tej jednej minuty. Dzięki osobnym plikom
+    możemy sprzątać obie rozdzielczości niezależnie. Dla podsumowań granicą są
+    pełne minuty starsze niż 30 dni.}
+\end{frame}
+
+\begin{frame}{Odczyt przełącza źródło na początku minuty}
+  \begin{diagram}{48}
+    \draw[axis] (4,34)--(140,34);
+    \boundary{76}{10}{36}
+    \node[lab] at (76,5) {zatwierdzona granica};
+    \solid{7}{74}{19}{podsumowania minutowe}
+    \soft{78}{138}{19}{surowe próbki}
+    \node[sub] at (72,43) {każde okno czytamy z jednego źródła};
+  \end{diagram}
+  \callout{Przy granicy 10:00 zapytanie o zakres od 09:58 do 10:02 czyta minuty 09:58 i 09:59 z podsumowań, a dane od 10:00 z surowych próbek.}
+  \speaker{Jan}{13:05--14:10}{
+    Jeśli ktoś wybiera zakres obejmujący oba źródła, dzielimy go dokładnie na
+    zatwierdzonej granicy. Starsze pełne okna pobieramy z podsumowań. Nowsze
+    liczymy z oryginałów. Ponieważ granica wypada na początku minuty, ta sama
+    minuta nie wejdzie do wyniku dwa razy.
+
+    Przed publikacją podsumowania widok nadal sięga po surowe dane. Po
+    publikacji część historyczna widzi gotowe rekordy. Maksimum z dłuższego
+    zakresu łączymy po obu stronach tej linii. Gdy zapytanie żąda podzbioru
+    starej minuty, sygnalizujemy, że mamy wyłącznie rozdzielczość minutową.
+    Nie możemy z podsumowania odtworzyć, co się działo przez wybrane pięć sekund.}
+\end{frame}
+
+\begin{frame}{Zostaje wysokość skoku i minuta jego wystąpienia}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.47\linewidth}
+      \centering
+      \mutedline{Surowa próbka}
+      {\LARGE\bfseries 90\%\par}\smallskip
+      \code{10:00:40}
+    \end{column}
+    \begin{column}{.47\linewidth}
+      \centering
+      \mutedline{Podsumowanie po 21 dniach}
+      {\LARGE\bfseries\textcolor{accent}{90\%}\par}\smallskip
+      \code{max} w minucie 10:00
+    \end{column}
+  \end{columns}
+  \medskip
+  \callout{Pomiar z 10:00:40 dotarł już po próbce z 10:01:00.}
+  \speaker{Jan}{14:10--15:00}{
+    Porównajmy odpowiedzi. Świeży zapis mówi, że konkretny pomiar o 10:00:40
+    wyniósł 90 procent. Po trzech tygodniach nadal zobaczymy maksymalne
+    obciążenie tej minuty, ale sekunda nie jest częścią podsumowania.
+    To świadoma wymiana szczegółu na dłuższą historię.
+
+    Jest jeszcze jedna rzecz, którą w tych wyliczeniach przyjąłem za oczywistą.
+    Pomiar 90 procent znalazł się wśród danych wejściowych. W naszym
+    przykładzie urządzenie dosłało go już po nadejściu próbki z 10:01:00.
+    Hubert pokaże, co trzeba zmienić w bazie, żeby ten pomiar w ogóle
+    znalazł się na wykresie.}
+\end{frame}
+
+\section{Próbki poza kolejnością}
+
+\sectioncard{Próbki poza\\kolejnością}{Baza przyjmuje spóźniony pomiar także wtedy, gdy zapisała już nowsze dane tej samej serii.}{Hubert}{15:00--15:10}{
+  W podsumowaniu zachowaliśmy skok do 90 procent. Wróćmy do chwili, w której
+  baza otrzymała tę próbkę.}
+
+\begin{frame}{Skok z 10:00:40 przychodzi jako ostatni}
+  \begin{diagram}{50}
+    \node[lab,anchor=west] at (4,7) {Kolejność przyjścia do bazy};
+    \foreach \x/\t/\v in {17/10:00:00/10,44/10:00:10/10,71/10:00:50/10,98/10:01:00/60}{
+      \node[box,minimum width=24mm] at (\x,23) {\code{\t}\\\v\%};
+    }
+    \node[active,minimum width=25mm] at (126,23) {\code{10:00:40}\\90\%};
+    \draw[axis] (4,36)--(140,36);
+    \node[sub,anchor=east] at (140,44) {chwila odbioru};
+  \end{diagram}
+  \callout{\hi{Zapis poza kolejnością} pozwala przyjąć pomiar starszy od już zapisanego.}
+  \speaker{Hubert}{15:10--16:05}{
+    Spójrzmy na kolejność odbioru, a nie na oś czasu z wykresu. Najpierw baza
+    dostała cztery pomiary. Dopiero potem przyszło 90 procent z 10:00:40.
+    Taką sytuację można uzyskać, gdy część pomiarów kolektor wysyła ponownie
+    po przerwie, a późniejszy pomiar został już dostarczony.
+
+    Dotąd pokazywaliśmy ten pomiar na wykresie, jakby nic nadzwyczajnego
+    się nie wydarzyło. Teraz rozpiszemy, co musi zrobić baza, żeby faktycznie
+    go tam pokazać. Zapis poza kolejnością pozwala przyjąć takie opóźnienie,
+    zachowując na odczycie porządek według czasu pomiaru.}
+\end{frame}
+
+\begin{frame}{Dziś starszy timestamp odpada przy zapisie}
+  \begin{diagram}{41}
+    \node[active,minimum width=39mm] at (30,14) {nowa próbka\\\code{10:00:40}};
+    \node[lab] at (72,14) {\(>\)};
+    \node[box,minimum width=39mm] at (113,14) {ostatnia próbka\\\code{10:01:00}};
+    \node[sub] at (72,33) {warunek przyjęcia próbki · fałsz w tym przykładzie};
+  \end{diagram}
+  \callout{Dopisywanie na koniec utrzymuje porządek \code{Vec}. W tym przykładzie wypada z niego skok.}
+  \speaker{Hubert}{16:05--16:55}{
+    W obecnym stanie szeregu pamiętamy największy przyjęty timestamp. Funkcja
+    accepts sprawdza, czy nowy jest od niego większy. To dobrze pasuje do
+    wektora: zapis dopisuje na koniec, odczyt może wyszukiwać granice zakresu
+    binarnie. W przedstawionej kolejności 10:00:40 jest jednak mniejsze od
+    10:01:00, więc skok w ogóle nie zostanie przyjęty.
+
+    Zależy nam, żeby typowy uporządkowany zapis nadal mógł dopisywać na koniec.
+    Dokładamy ograniczoną ścieżkę dla spóźnień i osobno ustalamy, jakie
+    spóźnienia chcemy obsługiwać.}
+\end{frame}
+
+\begin{frame}{Przyjmujemy spóźnienie do dwóch minut}
+  \begin{diagram}{48}
+    \draw[axis] (4,31)--(140,31);
+    \soft{40}{118}{18}{okno dopuszczalnego spóźnienia}
+    \boundary{40}{10}{32}
+    \boundary{118}{10}{32}
+    \node[sub] at (39,38) {09:59:00};
+    \node[sub] at (118,38) {10:01:00};
+    \node[peak] at (105,31) {};
+    \node[lab,anchor=east] at (101,43) {\hi{10:00:40}};
+    \node[sub] at (18,18) {za stara};
+    \node[sub,anchor=east] at (140,6) {najnowszy pomiar};
+  \end{diagram}
+  \callout{\hi{09:59:00} jeszcze mieści się w oknie. Dodatkowo odrzucamy zapis do każdej minuty zamkniętej już do podsumowania.}
+  \speaker{Hubert}{16:55--17:55}{
+    Limit liczymy względem najnowszego timestampu danej serii. Tym timestampem
+    jest 10:01:00, więc przy oknie dwóch minut 09:59:00 jest jeszcze dozwolone.
+    Wartość z 10:00:40 mieści się w oknie. Starsze wpisy odrzucamy. W ten sposób
+    opóźniona próbka nie może z dowolnej odległości zmienić historycznego wykresu.
+
+    Obowiązuje również granica zamkniętych minut do downsamplingu. Po domknięciu
+    okna nie dokładamy do niego pomiarów. Domknięcie czeka na trwające zapisy z tej
+    minuty, zanim ustali zbiór wejściowy. Przykładowe dwie minuty służą wyjaśnieniu
+    mechanizmu. Parametr dobieralibyśmy do opóźnień kolektora.}
+\end{frame}
+
+\begin{frame}{Spóźnione pomiary trafiają do osobnej struktury}
+  \begin{diagram}{51}
+    \node[lab,anchor=west] at (4,11) {\code{Vec}};
+    \plain{34}{58}{11}{00:00}
+    \plain{60}{84}{11}{00:10}
+    \plain{86}{110}{11}{00:50}
+    \plain{112}{139}{11}{01:00}
+    \node[lab,anchor=west] at (4,29) {\code{BTreeMap}};
+    \solid{34}{73}{29}{00:40 \(\to\) 90\%}
+    \node[sub,anchor=west] at (80,29) {klucz: timestamp};
+    \node[sub,anchor=west] at (4,45) {Czasy skrócone do minut i sekund po 10:00.};
+  \end{diagram}
+  \callout{Indeks ostatnich timestampów obejmuje też próbki zrzucone na dysk. Identyczne ponowienie liczymy raz. Przy konflikcie zostaje pierwszy pomiar.}
+  \speaker{Hubert}{17:55--19:05}{
+    Szybka ścieżka pozostaje taka sama: pomiary rosnące trafiają do wektora.
+    Dla opóźnionych trzymamy BTreeMap, mapę uporządkowaną według czasu
+    pomiaru. Wstawienie 10:00:40 nie przesuwa elementów głównego wektora.
+    Jeśli przyjdzie więcej spóźnionych wpisów, przy zrzucie możemy przejść
+    po mapie w kolejności rosnącej.
+
+    Trzeba jeszcze odróżnić spóźnienie od duplikatu. Krótki indeks przyjętych
+    timestampów obejmuje aktywne okno, w tym pomiary już zrzucone do pliku.
+    Ten sam czas i wartość liczymy raz. Gdy wartość jest inna, w tym projekcie
+    zostaje pierwsza. Po otwarciu bazy indeks okna odbudujemy z ostatnich
+    zapisanych danych i odtworzonych wpisów.}
+\end{frame}
+
+\begin{frame}{Nowy plik może zawierać wcześniejszy pomiar}
+  \begin{diagram}{54}
+    \node[lab,anchor=west] at (4,8) {Kolejność publikacji plików};
+    \plain{4}{46}{19}{\code{S1} · 00:00, 00:10}
+    \plain{51}{93}{19}{\code{S2} · 00:50, 01:00}
+    \solid{98}{140}{19}{\code{S3} · 00:40}
+    \draw[axis] (10,45)--(138,45);
+    \soft{14}{36}{38}{S1}
+    \soft{97}{126}{38}{S2}
+    \solid{70}{92}{38}{S3}
+    \node[sub,anchor=east] at (138,52) {czas pomiaru};
+  \end{diagram}
+  \callout{Bloki są posortowane wewnętrznie. Zakresy różnych plików mogą się także nakładać.}
+  \speaker{Hubert}{19:05--20:05}{
+    Dwa pierwsze zrzuty dały S1 i S2. Spóźniony pomiar przychodzi potem i może
+    trafić do osobnego, zwykłego surowego segmentu S3. Ten sam katalog opisuje
+    jego serię, zakres, offset, liczbę rekordów i CRC. Nowy jest układ
+    czasów między plikami. Późniejszy plik opisuje wcześniejszy pomiar.
+
+    Tutaj blok S3 wpada między zakresy S1 i S2. Gdyby spóźnienie dotyczyło
+    np. 10:00:55, zakres S3 przeciąłby zakres S2. Obecne otwieranie segmentów
+    sprawdza również kolejność zakresów tej samej serii między plikami.
+    W docelowym wariancie zachowujemy sprawdzanie porządku wewnątrz bloków,
+    a przecięcia między plikami obsługujemy przez scalanie.}
+\end{frame}
+
+\begin{frame}{Odczyt wstawia 90\% we właściwe miejsce}
+  \begin{diagram}{55}
+    \node[lab,anchor=west] at (4,8) {Zwykły strumień};
+    \plain{37}{60}{8}{00:00}
+    \plain{62}{85}{8}{00:10}
+    \plain{87}{110}{8}{00:50}
+    \plain{112}{137}{8}{01:00}
+    \node[lab,anchor=west] at (4,24) {Spóźniony};
+    \solid{74}{99}{24}{00:40}
+    \draw[flow] (86,30)--(86,37);
+    \node[lab,anchor=west] at (4,43) {Wynik};
+    \plain{36}{55}{43}{00:00}
+    \plain{57}{76}{43}{00:10}
+    \solid{78}{97}{43}{00:40}
+    \plain{99}{118}{43}{00:50}
+    \plain{120}{139}{43}{01:00}
+  \end{diagram}
+  \callout{Porównujemy najbliższe nieodczytane próbki obu strumieni. Kiedy trafiamy na parę 10:00:50 i 10:00:40, do wyniku najpierw trafia \hi{10:00:40}.}
+  \speaker{Hubert}{20:05--21:15}{
+    Otwieramy tylko bloki, których serie i zakresy pasują. Dla przykładu
+    mamy już pod ręką uporządkowany zwykły strumień oraz pojedynczy wpis
+    z nowego pliku. Zaczynamy od dwóch wskaźników. Porównuję 10:00:00
+    z 10:00:40, emituję wcześniejszy czas. Potem to samo dla 10:00:10.
+    Następny zwykły pomiar to 10:00:50, więc teraz do wyniku trafia 10:00:40
+    ze swoim 90 procent. Dokańczamy resztę zwykłego strumienia.
+
+    Przy równych kluczach wynik ma najwyżej jedną próbkę. Gdy za chwilę
+    ponownie odczytamy pierwszą minutę, jej maksimum wyniesie już 90 procent.
+    Ten uporządkowany strumień może zasilić również downsampling.}
+\end{frame}
+
+\begin{frame}{Po restarcie starsza próbka nadal może czekać w dzienniku}
+  \begin{diagram}{51}
+    \node[box,minimum width=46mm] at (32,14) {segment na dysku\\\code{10:01:00}};
+    \node[active,minimum width=54mm] at (109,14) {nowszy wpis w dzienniku\\\code{10:00:40}};
+    \draw[axis] (7,34)--(139,34);
+    \boundary{66}{6}{36}
+    \node[sub] at (66,43) {trwały punkt kontrolny dziennika};
+    \node[sub,anchor=east] at (139,49) {kolejność zapisu};
+  \end{diagram}
+  \callout{Punkt kontrolny obejmuje zapisany prefiks dziennika. Po restarcie odtwarzamy wpisy zapisane za nim.}
+  \speaker{Hubert}{21:15--22:15}{
+    Jeśli proces zatrzyma się przed zrzutem S3, 10:01:00 może już być na
+    dysku, a trwale zapisane 10:00:40 tylko w dzienniku. Gdybyśmy użyli
+    najnowszego czasu z dysku jako granicy odtwarzania, znów zgubilibyśmy
+    tę próbkę.
+
+    Projektowany katalog aktywnych segmentów przechowuje także punkt
+    kontrolny w porządku dziennika. Publikujemy go razem z plikami, które
+    obejmują cały wskazany prefiks zapisów. Po restarcie odtwarzamy
+    zaakceptowane rekordy za tym punktem, również wtedy, gdy ich czas
+    pomiaru jest wcześniejszy. Punkt kontrolny opisuje kolejność zapisu,
+    a timestamp opisuje mierzone zdarzenie.}
+\end{frame}
+
+\begin{frame}{Kolejny odczyt ponownie otworzy te same bloki}
+  \begin{diagram}{43}
+    \plain{5}{42}{10}{\code{S1}}
+    \plain{53}{90}{10}{\code{S2}}
+    \solid{101}{138}{10}{\code{S3}}
+    \draw[flow] (24,16)--(62,28);
+    \draw[flow] (72,16)--(72,28);
+    \draw[flow] (119,16)--(82,28);
+    \node[box,minimum width=50mm] at (72,35) {uporządkowany wynik};
+  \end{diagram}
+  \callout{Każde zapytanie o ten zakres ponownie płaci za otwarcie trzech plików, odczyt bloków i scalenie próbek.}
+  \speaker{Hubert}{22:15--23:00}{
+    Mamy już poprawny wynik. Został koszt: następne zapytanie o ten odcinek
+    znów musi sięgnąć do S1, S2 i S3 oraz połączyć ich zawartość. Wraz z
+    przyrostem małych plików takich wejść może być coraz więcej.
+
+    Chcemy zachować niezależność zapisu. Spóźniony pomiar trafia na dysk
+    w swoim segmencie, bez natychmiastowego przepisywania dotychczasowych
+    plików. Jest jednak chwila, w której warto scalić te pliki raz i zachować
+    wynik do kolejnych odczytów. Właśnie po to wprowadzamy kompakcję.}
+\end{frame}
+
+\section{Kompakcja}
+
+\sectioncard{Kompakcja}{Scalamy kilka segmentów w jeden. Zachowujemy te same pomiary, a kolejne zapytania mają mniej plików do odczytu.}{Hubert}{23:00--23:10}{
+  Każdy odczyt mógłby sam połączyć te same bloki. Zobaczmy, co się zmieni,
+  gdy baza zapisze wynik scalania.}
+
+\begin{frame}{Trzy pliki można zastąpić jednym}
+  \begin{diagram}{43}
+    \plain{5}{27}{19}{\code{S1}}
+    \plain{31}{53}{19}{\code{S2}}
+    \solid{57}{79}{19}{\code{S3}}
+    \draw[flow] (83,19)--(101,19);
+    \soft{105}{139}{19}{\code{S4}}
+    \node[sub] at (42,31) {trzy źródła dla tej samej serii};
+    \node[sub] at (122,31) {jeden segment};
+  \end{diagram}
+  \callout{\hi{Kompakcja} przepisuje kilka segmentów do nowego pliku z tymi samymi pomiarami.}
+  \speaker{Hubert}{23:10--23:55}{
+    Wyobraźmy sobie, że o przebieg CPU z tej minuty wielokrotnie pyta
+    dashboard. Każde takie zapytanie szuka bloków w trzech plikach i scala
+    je, a kolejne zrzuty mogą dołożyć następne wejścia. Kompakcja to
+    zadanie w tle, które przygotowuje jeden plik w miejsce kilku.
+
+    Chcemy móc policzyć tę samą charakterystykę CPU co przed wykonaniem
+    zadania. Pięć surowych pomiarów ma pozostać pięcioma pomiarami.
+    Czytamy teraz dane inaczej rozłożone w plikach. W downsamplingu
+    zmienialiśmy rozdzielczość danych, a tutaj zmieniamy ich układ fizyczny.}
+\end{frame}
+
+\begin{frame}{Do jednego przebiegu wybieramy zgodne segmenty}
+  \begin{diagram}{50}
+    \node[sub,anchor=west] at (4,5) {lista aktywnych segmentów na osi czasu};
+    \soft{5}{25}{16}{\code{S1}}
+    \solid{31}{55}{16}{\code{S3}}
+    \soft{61}{86}{16}{\code{S2}}
+    \plain{109}{137}{16}{\code{S8}}
+    \draw[accent,thick] (5,25)--(5,28)--(86,28)--(86,25);
+    \node[lab] at (46,36) {grupa \code{Raw} do scalenia};
+    \node[sub] at (120,36) {późniejszy zakres};
+    \node[sub] at (72,46) {sąsiednie lub nakładające się zakresy · limit rozpiętości wyniku};
+  \end{diagram}
+  \callout{Grupujemy \code{Raw} z \code{Raw} albo \code{Rollup1m} z \code{Rollup1m}. Każdy rodzaj segmentu zachowuje swoją rozdzielczość i retencję.}
+  \speaker{Hubert}{23:55--24:45}{
+    Pracownik w tle bierze widok listy aktywnych segmentów. Z metadanych
+    wybiera kilka niewielkich plików o sąsiednich lub przecinających się
+    zakresach. Na rysunku są to nasze S1, S3 i S2. Katalog pozwala ustalić
+    zakres oraz rodzaj bez dekodowania wszystkich pomiarów.
+
+    Osobno zbieramy pliki Raw i osobno Rollup1m, bo ich rekordy mają inne
+    znaczenie oraz różną retencję. Dla wyniku mamy limit rozpiętości czasu.
+    S8 jest dużo późniejszy i zostaje do innego przebiegu. Ogranicza to
+    koszt przepisywania oraz wielkość jednego zadania.}
+\end{frame}
+
+\begin{frame}{Kopiec wskazuje najbliższy pomiar z wejść}
+  \begin{diagram}{51}
+    \node[sub,anchor=west] at (5,4) {Pobranie pierwszej próbki dla jednej serii};
+    \plain{5}{47}{14}{S1 · 00:00, 00:10}
+    \solid{51}{93}{14}{S3 · 00:40}
+    \plain{97}{139}{14}{S2 · 00:50, 01:00}
+    \draw[flow] (26,20)--(59,29);
+    \draw[flow] (72,20)--(72,29);
+    \draw[flow] (118,20)--(85,29);
+    \node[box,minimum width=57mm] at (72,34) {\hi{00:00} \quad 00:40 \quad 00:50};
+    \node[sub] at (72,46) {po pobraniu 00:00 z S1 dodajemy 00:10 z S1};
+  \end{diagram}
+  \callout{Kopiec trzyma po jednej próbce z każdego wejścia. Przy \(k\) wejściach pobranie i podmiana kosztują \(O(\log k)\) na próbkę.}
+  \speaker{Hubert}{24:45--25:55}{
+    Wyszukujemy katalogi bloków i grupujemy wpisy tej samej serii według
+    LabelSet, czyli kompletu etykiet. Dla CPU z backup-01 mamy trzy
+    posortowane wejścia. Z każdego bierzemy po jednym najbliższym
+    timestampie. Trzymamy je w kopcu minimum, z którego możemy pobrać
+    najmniejszy klucz bez porównywania całej zawartości plików.
+
+    Pierwsze jest 10:00:00 z S1. Wypisujemy tę próbkę i dodajemy do kopca
+    10:00:10 z tego samego S1. Przy następnym kroku wypisujemy 10:00:10,
+    następnie 10:00:40 z S3, a potem obie próbki z S2. Kopiec trzyma
+    najwyżej jedno czoło z każdego wejścia. Przy \(k\) wejściach pojedynczy
+    krok wyboru kosztuje rzędu \(\log k\).}
+\end{frame}
+
+\begin{frame}{Wynik trafia do nowego bloku z własnym katalogiem}
+  \begin{diagram}{49}
+    \plain{4}{25}{14}{00:00}
+    \plain{27}{48}{14}{00:10}
+    \solid{50}{72}{14}{00:40}
+    \plain{74}{95}{14}{00:50}
+    \plain{97}{118}{14}{01:00}
+    \node[sub,anchor=west] at (122,14) {czas};
+    \node[box,minimum width=123mm] at (72,34)
+      {CPU na backup-01 \quad zakres 10:00–10:01 \quad 5 rekordów \quad nowy offset i CRC};
+  \end{diagram}
+  \callout{Pięć surowych rekordów zajmuje \hi{80 bajtów}. Nagłówek i katalog zajmują dodatkowe miejsce.}
+  \speaker{Hubert}{25:55--26:45}{
+    Po scaleniu widzimy uporządkowany blok z tymi samymi pięcioma
+    pomiarami. Zawiera on 90 procent w 10:00:40. Dla nowego bloku
+    liczymy granice czasu, pozycję początku w nowym pliku, liczbę
+    rekordów i nową sumę kontrolną. To pola z pierwszej prezentacji.
+
+    Dzięki temu czytnik zakresu posługuje się normalnym katalogiem
+    również po kompakcji. Kiedy zapytanie dotyczy innej serii, może
+    ominąć blok CPU i skoczyć na offset potrzebnego bloku. Sam S4 jest
+    jednak na razie tylko zapisanym wynikiem. Jeszcze nie podmieniliśmy
+    widoku, z którego korzystają zapytania.}
+\end{frame}
+
+\begin{frame}{Gotowy segment przejmuje ruch przy publikacji listy}
+  \begin{diagram}{57}
+    \node[sub,anchor=west] at (4,6) {1 · Przed publikacją};
+    \plain{56}{103}{6}{aktywne S1, S2, S3}
+    \soft{108}{140}{6}{zapisany S4}
+    \draw[flow] (79,13)--(79,20);
+    \node[sub,anchor=west] at (4,27) {2 · Po publikacji};
+    \solid{56}{103}{27}{aktywny S4}
+    \node[sub] at (123,27) {nowe odczyty};
+    \draw[flow] (79,34)--(79,41);
+    \node[sub,anchor=west] at (4,48) {3 · Po starych odczytach};
+    \plain{56}{140}{48}{można zwolnić pliki S1, S2, S3}
+  \end{diagram}
+  \mutedline{Po restarcie obowiązuje ostatnia trwała lista. Przed podmianą wskazuje S1, S2 i S3, a po niej S4.}
+  \speaker{Hubert}{26:45--28:00}{
+    Najpierw w całości zapisujemy i utrwalamy S4. Do tego czasu obowiązuje
+    trwała lista z S1, S2 i S3. Następnie publikujemy atomowo nową listę,
+    na której jest S4. Od tej chwili nowe zapytania widzą S4. Zapytanie,
+    które wcześniej pobrało stary widok katalogu, może dokończyć pracę
+    na starych plikach. Sprzątanie czeka, aż ostatni taki odczyt je zwolni.
+
+    Po restarcie przed publikacją po prostu czytamy poprzednią listę.
+    Gdy publikacja jest już trwała, czytamy nową. Osierocony plik
+    nigdy sam nie dołącza do listy, nawet jeśli ma końcówkę seg.
+    Dzięki temu zapytanie nie połączy jednocześnie oryginałów i ich
+    skompaktowanej kopii. W trakcie zmiany obie wersje zajmują miejsce.}
+\end{frame}
+
+\begin{frame}{Zysk zależy od szerokości zapytania}
+  \begin{diagram}{48}
+    \node[lab,anchor=west] at (4,7) {Szeroki odczyt};
+    \node[sub,anchor=west] at (46,7) {mniej plików i mniej strumieni do scalenia};
+    \solid{46}{137}{18}{większy przedział historii}
+    \node[lab,anchor=west] at (4,30) {Wąski odczyt};
+    \node[sub,anchor=west] at (46,30) {offset pomija obce bloki, ale blok CPU może być większy};
+    \soft{46}{137}{41}{blok CPU po kompakcji}
+    \draw[ink,very thick] (67,47)--(77,47);
+  \end{diagram}
+  \callout{Koszt kompakcji to odczyt wejść, zapis wyniku i chwilowe miejsce na obie wersje plików.}
+  \speaker{Hubert}{28:00--29:00}{
+    Przy szerokim zapytaniu spodziewamy się mniejszej liczby osobnych
+    odczytów, bo kilka plików zamieniliśmy w jeden. Z drugiej strony,
+    zapytanie o kilka sekund CPU musi sięgnąć do pasującego bloku.
+    Katalog z offsetami pozwoli ominąć bloki innych serii, ale jeden
+    nowy blok CPU może być większy od starego i do sprawdzenia jego CRC
+    czytamy cały blok.
+
+    Stąd ograniczenie rozmiaru grupy i zakresu segmentu wynikowego.
+    Za tę pracę w tle płacimy odczytem i nowym zapisem oraz tymczasową
+    przestrzenią na obie wersje. Przy doborze limitu porównalibyśmy liczbę
+    otwartych plików, bajty odczytane dla wąskiego i szerokiego zakresu
+    oraz koszt samego przepisania.}
+\end{frame}
+
+\begin{frame}{Po 21 dniach zostaje informacja o skoku}
+  \begin{diagram}{54}
+    \node[lab,anchor=west] at (4,6) {10:00:40 · surowe 90\%};
+    \node[box,minimum width=61mm] at (109,6) {przyjęte po czasie};
+    \draw[flow] (109,12)--(109,16);
+    \node[box,minimum width=61mm] at (109,22) {scalone z resztą próbek};
+    \draw[flow] (109,28)--(109,32);
+    \node[active,minimum width=61mm] at (109,38) {zachowane jako maksimum minuty};
+    \node[lab,anchor=west] at (4,38) {10:00 · maksimum 90\%};
+    \node[sub,anchor=west] at (4,49) {retencja może już wycofać surowy segment};
+  \end{diagram}
+  \speaker{Hubert}{29:00--30:00}{
+    Wróćmy do jednego pomiaru. Czujnik dostarczył 90 procent z opóźnieniem.
+    Przyjęliśmy go do uporządkowanego bufora spóźnionych wpisów. W chwili
+    odczytu połączyliśmy kilka bloków, a później kompakcja zachowała ten
+    sam wynik w jednym segmencie.
+
+    Gdy minął tydzień, zapisaliśmy minutę jako podsumowanie i dopiero
+    po jego zatwierdzeniu mogliśmy zwolnić stary plik. Po trzech tygodniach
+    dalej wiemy, która minuta doszła do 90 procent. Do porównania
+    kilku dni wystarczy to, co zachowaliśmy. Dokładna sekunda była
+    częścią surowych danych i miała swój ustalony czas życia. Taką
+    obietnicę dla danych projektujemy w rust-tsdb.}
+\end{frame}
+
+\appendix
+\renewcommand{\slidenumber}{}
+\section{Dodatek}
+
+\begin{frame}[noframenumbering]{Docelowy format segmentu i dwa rodzaje bloków}
+  \small
+  \begin{tabular}{@{}L{.27\linewidth}L{.69\linewidth}@{}}
+    \toprule
+    Warstwa & Dane \\
+    \midrule
+    Nagłówek & sygnatura, wersja, liczba bloków, rodzaj segmentu \\
+    Katalog & \code{LabelSet}, zakres czasu, offset w pliku, liczba rekordów, CRC32 bloku \\
+    \code{Raw} & posortowane rekordy \code{(timestamp: u64, value: f64)} \\
+    \code{Rollup1m} & posortowane rekordy \code{(minute\_start, count, sum, min, max)} \\
+    \bottomrule
+  \end{tabular}
+  \medskip
+  \callout{Pierwsza prezentacja pokazała układ nagłówek–katalog–bloki. Rodzaj segmentu i rekord minutowy są tu rozszerzeniem projektu.}
+  \backup{Obecny kod segmentu zapisuje payload JSON opakowany nagłówkiem, długością i CRC. W omawianej propozycji przyjmujemy binarny układ z pierwszego wystąpienia. Offset jest pozycją bajtową liczoną od początku pliku. W surowym bloku próbka ma 16 bajtów w porządku little-endian. Granica retencji segmentu wynika z końców zakresów w katalogu.}
+\end{frame}
+
+\begin{frame}[noframenumbering]{Wspólna publikacja danych i metadanych}
+  \footnotesize
+  \begin{tabular}{@{}L{.29\linewidth}L{.67\linewidth}@{}}
+    \toprule
+    Zdarzenie & Co zatwierdza jedna wersja listy aktywnych segmentów \\
+    \midrule
+    Zrzut z pamięci & Nowe pliki oraz trwała pozycja końca pełnego prefiksu zapisów objętych zrzutem \\
+    Zapis podsumowań & Nowe pliki minutowe i przesunięcie zatwierdzonej granicy po domknięciu minut dla zapisów \\
+    Kompakcja & Nowy plik zamiast wejść danej kompaktowanej grupy \\
+    Restart & Wybór ostatniej trwale opublikowanej listy i odtwarzanie zaakceptowanych zapisów za jej punktem kontrolnym \\
+    \bottomrule
+  \end{tabular}
+  \medskip
+  \mutedline{Wycofane pliki usuwamy po zwolnieniu ich przez odczyty poprzedniej wersji.}
+  \backup{Trwała pozycja może być parą identyfikator pliku dziennika i offset kompletnego rekordu. Przechwytujemy spójną porcję zaakceptowanych zapisów, aby punkt kontrolny objął cały prefiks, również w przypadku opóźnionych próbek. Gdy zadania utrzymaniowe pracują na starszym widoku, przy publikacji sprawdzamy, czy ich wejścia są nadal aktywne. Publikacja następuje po utrwaleniu plików wynikowych. Stare widoki trzymają odwołania do swoich plików.}
+\end{frame}
+
+\begin{frame}[noframenumbering]{Punkty odniesienia}
+  \begin{itemize}
+    \item \href{https://prometheus.io/docs/prometheus/latest/storage/}{Prometheus · retencja całych bloków i kompakcja}
+    \item \href{https://thanos.io/tip/components/compact.md/\#downsampling}{Thanos · podsumowania i osobna retencja rozdzielczości}
+    \item \href{https://grafana.com/blog/new-in-grafana-mimir-introducing-out-of-order-sample-ingestion/}{Grafana Mimir · zapis poza kolejnością i scalanie przy odczycie}
+  \end{itemize}
+  \medskip
+  \mutedline{rust-tsdb · prezentacja z pierwszego seminarium, slajd „Segment · projekt formatu binarnego”.}
+  \backup{Punkty w repozytorium: docs/seminarium/prezentacja.tex, src/engine/disk/segment.rs oraz src/engine/memory/series.rs. Materiały zewnętrzne opisują działające systemy i są punktem odniesienia dla prezentowanego projektu. Parametry siedmiu dni, 30 dni i dwóch minut dotyczą wyłącznie omawianego scenariusza.}
+\end{frame}
+
+\end{document}
