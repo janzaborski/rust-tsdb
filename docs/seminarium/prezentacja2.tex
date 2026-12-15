@@ -1,0 +1,527 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[polish]{babel}
+\usepackage{lmodern,booktabs,array,colortbl,tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\definecolor{ink}{HTML}{142D42}
+\definecolor{accent}{HTML}{007F83}
+\definecolor{muted}{HTML}{536778}
+\definecolor{pale}{HTML}{EAF5F4}
+\setbeamercolor{normal text}{fg=ink,bg=white}
+\setbeamercolor{structure}{fg=accent}
+\setbeamercolor{frametitle}{fg=ink}
+\setbeamercolor{block title}{fg=white,bg=accent}
+\setbeamercolor{block body}{fg=ink,bg=pale}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+\setbeamerfont{block title}{size=\normalsize,series=\bfseries}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize items}[circle]
+\setbeamertemplate{headline}{}
+\setbeamersize{text margin left=8mm,text margin right=8mm}
+\setbeamertemplate{frametitle}{\vspace{3mm}\insertframetitle\par\vspace{1mm}}
+\setbeamertemplate{footline}{%
+  \hfill\textcolor{muted}{\scriptsize\insertframenumber/\inserttotalframenumber}\hspace{8mm}\vspace{3mm}}
+\newcommand{\takeaway}[1]{\par\vspace{2mm}{\setlength{\fboxsep}{5pt}%
+  \colorbox{pale}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{#1}}}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+% Kompilacja w docs/seminarium: latexmk -pdf prezentacja2.tex
+% Wersja dla prowadzących:
+% pdflatex -jobname=notatki2 '\def\notatki{1}\input{prezentacja2.tex}'
+\ifdefined\notatki
+  \setbeameroption{show only notes}
+  \setbeamercolor{note title}{fg=ink,bg=pale}
+  \setbeamercolor{note page}{fg=ink,bg=white}
+  \setbeamerfont{note page}{size=\small}
+\fi
+\graphicspath{{./}{docs/seminarium/}}
+\title{Odporność na awarie i współbieżność w rust-tsdb}
+\author{Hubert Błonowski i Jan Zaborski}
+\hypersetup{pdfauthor={Hubert Błonowski, Jan Zaborski}}
+\newcommand{\hi}[1]{\textcolor{accent}{\textbf{#1}}}
+\newcommand{\subtle}[1]{{\small\color{muted}#1}}
+\newcommand{\pointofslide}[1]{\takeaway{\small #1}}
+\tikzset{
+  box/.style={draw=accent,fill=pale,rounded corners=2pt,align=center,
+    minimum height=10mm,inner sep=2pt,font=\small},
+  strong/.style={box,fill=accent,text=white,font=\small\bfseries},
+  quiet/.style={box,fill=white,draw=muted!75,text=muted},
+  flow/.style={-{Stealth[length=2mm]},thick,accent},
+  back/.style={-{Stealth[length=2mm]},thick,dashed,ink},
+  caption/.style={font=\footnotesize,text=muted,align=center,inner sep=1pt},
+  labelleft/.style={anchor=west,font=\small\bfseries,inner sep=0pt},
+  tick/.style={muted!60,densely dashed},
+  track/.style={draw=muted!40,thin},
+  lane/.style={font=\small,anchor=west,inner sep=0pt},
+}
+% Wspólny układ współrzędnych dla diagramów. Oś czasu biegnie w prawo.
+\newenvironment{diagram}[1]{%
+  \par\centering\begin{tikzpicture}[x=.98mm,y=-1mm]
+  \path[use as bounding box] (0,0) rectangle (144,#1);
+}{\end{tikzpicture}\par}
+\newcommand{\barstep}[5]{%
+  \path[draw=accent!65,fill=#4,rounded corners=1pt] (#1,{#3-4.5}) rectangle (#2,{#3+4.5});
+  \node[font=\footnotesize,inner sep=1pt] at ({(#1+#2)/2},#3) {#5};}
+\newcommand{\rowline}[2]{%
+  \node[labelleft] at (0,#1) {#2};
+  \draw[track] (33,#1)--(143,#1);}
+% Wybrane wiersze z db.rs, objaśnienia po prawej stronie.
+\newcommand{\rustline}[3]{%
+  \node[anchor=west,font=\footnotesize\ttfamily,inner sep=0pt] at (3,#1) {#2};
+  \node[lane,font=\footnotesize] at (89,#1) {#3};}
+\newcommand{\cue}[1]{\par\hi{#1}\par\vspace{2mm}}
+
+\begin{document}
+\begin{frame}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.49\linewidth}
+      {\color{accent}\large Seminarium dyplomowe II}\par\vspace{4mm}
+      {\Large\bfseries Odporność na awarie\\[.6mm]i współbieżność\\[.6mm]w rust-tsdb}\par\vspace{5mm}
+      Hubert Błonowski i Jan Zaborski
+    \end{column}
+    \begin{column}{.50\linewidth}
+      \centering\includegraphics[width=\linewidth]{mini-tsdb-crab.png}
+    \end{column}
+  \end{columns}
+  \note{\cue{Jan \enspace 0:00--0:20}
+    Od razu przejdź do przykładu. Baza zapisała trzy pomiary.
+    Po awarii znajdujemy na dysku więcej wpisów, niż wysłał klient. Skąd ta różnica?}
+\end{frame}
+
+\section{Odporność na awarie}
+% Jan, 0:20--3:00. Stan w przykładzie jest celowo uproszczony.
+\begin{frame}{Co odczytamy po restarcie?}
+  \subtle{Jeden szereg temperatury. Klient wysłał trzy próbki w trybie \code{written}.}
+  \begin{diagram}{45}
+    \foreach \x/\tm/\val in {56/1/7,90/2/8,124/3/9}{
+      \node[caption] at (\x,5) {\tm\,s};
+      \draw[tick] (\x,9)--(\x,44);
+    }
+    \node[labelleft] at (0,14) {Segment danych};
+    \node[labelleft] at (0,27) {Starszy WAL};
+    \node[labelleft] at (0,40) {Nowszy WAL};
+    \foreach \x/\val in {56/7,90/8}{
+      \node[strong,minimum width=30mm] at (\x,14) {\val\,$^\circ$C};
+      \node[box,minimum width=30mm] at (\x,27) {\val\,$^\circ$C};
+    }
+    \node[box,minimum width=30mm] at (124,40) {9\,$^\circ$C};
+  \end{diagram}
+  \pointofslide{Proces zakończył się przed usunięciem starszego WAL. Ile próbek odczytamy po restarcie?}
+  \note{\cue{Jan \enspace 0:20--3:00}
+    Przyjmijmy, że zrzut objął pierwsze dwie próbki.
+    Segment jest już widoczny. Do nowego WAL trafił zapis z trzeciej sekundy.
+    Proces kończy się, zanim zdąży posprzątać poprzedni plik. Pokaż pięć fizycznych
+    wystąpień i poproś o typy. Co dałoby zwykłe sklejenie wszystkich plików?
+    Co stracilibyśmy, gdybyśmy całkowicie zignorowali WAL? Do odpowiedzi wrócimy po
+    prześledzeniu zrzutu. Dokładny wariant testowy pokazujemy później.}
+\end{frame}
+
+% Jan, 3:00--7:00. src/engine/db.rs i src/engine/disk/segment.rs
+\begin{frame}
+  \frametitle{Kiedy można usunąć starszy WAL?}
+  \only<1-2>{%
+    \subtle{Wątek zrzutu wyznacza granicę w WAL i przejmuje próbki z buforów szeregów.}
+    \begin{diagram}{40}
+      \foreach \x/\id/\txt in {14/1/{zapis\\\code{.tmp}},43/2/{\code{sync\_all}\\pliku},
+        72/3/{\code{rename}\\na \code{.seg}},101/4/{\code{sync\_all}\\katalogu},130/5/{usunięcie\\starego WAL}}{
+        \node[box,minimum width=24mm,minimum height=15mm,font=\footnotesize] (op\id) at (\x,19) {\txt};
+      }
+      \foreach \i/\j in {1/2,2/3,3/4,4/5}{\draw[flow] (op\i.east)--(op\j.west);}
+      \only<1>{\def\cutx{57.5}\def\cutname{A}}
+      \only<2>{\def\cutx{115.5}\def\cutname{B}}
+      \draw[ink,very thick,dashed] (\cutx,7)--(\cutx,31);
+      \node[font=\small\bfseries] at (\cutx,4) {Awaria \cutname};
+      \only<1>{\node[caption] at (72,36) {Po restarcie baza pomija plik tymczasowy.};}
+      \only<2>{\node[caption] at (72,36) {Po restarcie baza widzi gotowy segment i starszy WAL.};}
+    \end{diagram}
+    \only<1>{\pointofslide{\hi{Awaria A.} Dane są już w pliku \code{.tmp}, ale przy starcie baza szuka plików \code{.seg}. Do odzyskania próbek potrzebuje WAL.}}
+    \only<2>{\pointofslide{\hi{Awaria B.} Segment jest już zatwierdzony. Po potwierdzeniu rotacji WAL baza może usunąć pliki do wyznaczonej granicy.}}
+  }
+  \only<3>{%
+    \subtle{Wybrane wiersze z \code{DbShared::flush\_to\_disk}}
+    \begin{diagram}{42}
+      \fill[pale] (0,2) rectangle (86,40);
+      \rustline{7}{let ticket = self.wal.mark\_cut();}{wyznaczenie granicy}
+      \rustline{16}{let result = disk.flush(\&table);}{zapis segmentu}
+      \draw[muted,dashed] (1,21)--(84,21);
+      \node[lane,text=accent,font=\footnotesize\bfseries] at (89,21) {dalej tylko po sukcesie};
+      \rustline{28}{let cut = self.wal.wait\_cut(ticket);}{numer zamkniętego pliku}
+      \rustline{37}{self.wal.remove\_through(cut)?;}{usunięcie plików do granicy}
+    \end{diagram}
+    \pointofslide{Jeśli zapis segmentu zawiedzie, baza przechodzi w stan \code{Failed}. Zachowuje WAL, żeby przy restarcie odtworzyć próbki.}}
+  \note<1>{\cue{Jan \enspace 3:00--4:30}
+    Granica wyznaczona przez mark\_cut wskazuje,
+    którą część dziennika będzie wolno usunąć. Wątek WAL obsługuje rotację równolegle
+    ze zrzutem. Zapis pliku tymczasowego obejmuje nagłówek, długość, sumę kontrolną
+    i dane. Po synchronizacji pliku wciąż mamy nazwę tymczasową. Przy starcie wybieramy
+    tylko segmenty o prawidłowej nazwie. Przedwczesne skasowanie WAL odebrałoby
+    bazie źródło danych potrzebne w tym punkcie.}
+  \note<2>{\cue{Jan \enspace 4:30--5:45}
+    Zmiana nazwy w tym samym katalogu udostępnia gotowy
+    plik. Synchronizacja katalogu utrwala zmianę wpisu. Przez chwilę mamy dwa źródła
+    tych samych próbek. To właśnie sytuacja z początku prezentacji.}
+  \note<3>{\cue{Jan \enspace 5:45--7:00}
+    Pokaż rozdzielenie zlecenia rotacji od oczekiwania na jej wynik.
+    Dopiero po sukcesie zrzutu
+    i zakończeniu rotacji wait\_cut zwraca numer ostatniego zamkniętego pliku.
+    remove\_through usuwa stare pliki i synchronizuje katalog WAL. Jeżeli zapis
+    segmentu się nie powiedzie, baza przechodzi w stan Failed i zachowuje WAL.}
+\end{frame}
+
+% Jan, 7:00--11:00. tests/server_recovery.rs, recover_across_flush(true)
+\begin{frame}
+  \only<1>{%
+    \frametitle{Jak baza rozpoznaje powtórzone próbki?}
+    \subtle{Z segmentu odczytujemy 7 i 8\,$^\circ$C. Najnowsza próbka ma czas 2\,s.}
+    \begin{diagram}{41}
+      \node[labelleft] at (0,10) {Wpis w WAL};
+      \node[labelleft] at (0,25) {Warunek};
+      \node[labelleft] at (0,36) {Decyzja};
+      \foreach \x/\tm/\v in {50/1/7,87/2/8,124/3/9}{
+        \node[box,minimum width=32mm] at (\x,10) {\tm\,s $\cdot$ \v\,$^\circ$C};
+        \draw[flow] (\x,15)--(\x,20);
+      }
+      \node at (50,25) {$1 < 2$};
+      \node at (87,25) {$2 = 2$};
+      \node at (124,25) {$3 > 2$};
+      \node[caption] at (50,36) {pomiń};
+      \node[caption] at (87,36) {pomiń};
+      \node[strong,minimum width=32mm,minimum height=8mm] at (124,36) {dodaj 9\,$^\circ$C};
+    \end{diagram}
+    \pointofslide{Po restarcie odczyt zwraca \hi{[7, 8, 9]}. Dla każdego szeregu baza przyjmuje tylko próbki późniejsze od ostatniej zaakceptowanej.}
+    \note{\cue{Jan \enspace 7:00--9:00}
+      Segmenty są otwierane według numerów. Silnik sprawdza ich
+      zawartość i zapamiętuje ostatni czas każdego szeregu. Przy odtwarzaniu etykiety
+      wiążą ID z WAL z indeksem nowego procesu. O przyjęciu próbki rozstrzyga
+      porównanie czasów, bez porównywania temperatur. Taka reguła oznacza również
+      pomijanie spóźnionych próbek. Za chwilę pokażemy, jak odtworzyliśmy podobną
+      sytuację w powtarzalnym teście.}
+  }
+  \only<2>{%
+    \frametitle{Jak odtworzyliśmy awarię w teście?}
+    \begin{diagram}{45}
+      \foreach \y/\n/\act/\detail in {
+        5/1/{Zapis 7}/Kopiujemy WAL zawierający tylko próbkę 7.,
+        17/2/{Zapis 8}/Czekamy na segment i usunięcie starego WAL.,
+        29/3/{Zapis 9}/Po potwierdzeniu wysyłamy \code{SIGKILL}.,
+        41/4/{Restart}/Przywracamy kopię WAL i uruchamiamy bazę.}{
+        \node[strong,minimum width=31mm,minimum height=8.5mm] at (16,\y) {\act};
+        \node[lane] at (36,\y) {\detail};
+      }
+    \end{diagram}
+    \pointofslide{Odczyt zwrócił \hi{3 próbki}. Z WAL pochodziła tylko \hi{1 próbka}.\\
+      \code{tsdb\_engine\_wal\_recovered\_samples = 1}}
+    \note{\cue{Jan \enspace 9:00--11:00}
+      Test uruchamia serwer w osobnym procesie z progiem dwóch
+      próbek. Zamiast próbować trafić sygnałem w krótkie okno czasowe, przywracamy
+      kopię z pierwszą próbką. W tej konkretnej próbie powtarza się tylko 7.
+      Oczekiwanie na segment i zniknięcie starego WAL jest konieczne, bo zrzut
+      działa w tle. Metryka liczy nowo przyjęte próbki. Po dopisaniu 10 i kolejnym
+      restarcie odczyt zwraca całą czwórkę.}
+  }
+\end{frame}
+
+% Jan, 11:00--15:00. tests/server_recovery.rs, src/engine/disk/wal/reader.rs
+\begin{frame}{Co zrobić z uszkodzonym rekordem?}
+  \only<1>{%
+    \hi{Najnowszy WAL}\enspace Po awarii dopisujemy fragment kolejnego rekordu.
+    \begin{diagram}{39}
+      \node[caption] at (31,6) {poprawny rekord};
+      \node[caption] at (80,6) {nagłówek};
+      \node[caption] at (119,6) {dane rekordu};
+      \barstep{1}{61}{16}{pale}{próbki 7 i 8}
+      \barstep{63}{97}{16}{accent!20}{9 bajtów}
+      \barstep{99}{115}{16}{accent!20}{3 B}
+      \draw[muted,dashed] (115.5,11.5) rectangle (142,20.5);
+      \node[caption] at (129,16) {brak 5 B};
+      \draw[ink,thick] (62,7)--(62,27);
+      \draw[ink] (63,23)--(63,26)--(115,26)--(115,23);
+      \node[font=\small\bfseries,text=accent] at (89,32) {12 bajtów do usunięcia};
+    \end{diagram}
+    \pointofslide{Nagłówek zapowiada 8 bajtów danych. Baza znajduje 3, obcina plik do końca poprawnego rekordu i odzyskuje obie próbki.}}
+  \only<2>{%
+    \hi{Starszy WAL}\enspace Zmieniamy jeden bit danych i tworzymy kolejny plik.
+    \begin{diagram}{39}
+      \node[caption] at (38,6) {starszy plik};
+      \node[caption] at (112,6) {najnowszy plik};
+      \node[box,minimum width=70mm] at (38,17) {CRC zapisane $\ne$ CRC obliczone};
+      \node[quiet,minimum width=52mm] at (112,17) {pusty WAL};
+      \draw[flow] (38,22)--(38,28);
+      \node[font=\small\ttfamily] at (38,33) {ChecksumMismatch};
+      \node[font=\small\bfseries] at (112,33) {Kod wyjścia 1};
+    \end{diagram}
+    \pointofslide{Baza przerywa start przed otwarciem portu HTTP. W starszym pliku błąd CRC może oznaczać uszkodzenie środka historii.}}
+  \note<1>{\cue{Jan \enspace 11:00--13:00}
+    W teście najpierw kończymy proces i dopiero wtedy
+    symulujemy przerwany zapis. Pełny nagłówek ma dziewięć bajtów. Odczyt
+    zwraca trzy z ośmiu oczekiwanych bajtów. Czytnik przechowuje offset ostatniego
+    poprawnego rekordu i skraca do niego plik. Metryka obcięcia wynosi 12 bajtów.
+    Po kolejnym zapisie i restarcie wynosi zero.}
+  \note<2>{\cue{Jan \enspace 13:00--15:00}
+    Zmiana bitu zachowuje długość, więc do wykrycia
+    błędu potrzebna jest suma kontrolna. Obecność nowszego pliku rozstrzyga, że
+    sprawdzany plik jest starszy. Tu błąd przerywa start. W najnowszym pliku również
+    błąd CRC może spowodować obcięcie od ostatniego dobrego rekordu. W osobnym teście bez segmentów odzyskaliśmy cztery próbki po SIGKILL w trybie written. System operacyjny działał przez cały eksperyment. Utrata zasilania wymagałaby osobnego testu.
+    Oddaj głos Hubertowi. Co robi serwer, gdy podczas zrzutu przychodzą zapytania?}
+\end{frame}
+
+\section{Współbieżność}
+% Hubert, 15:00--19:00. src/server/api/prom.rs, src/server/query_executor.rs
+\begin{frame}
+  \only<1>{%
+    \frametitle{Który wątek obsłuży zapytanie z Grafany?}
+    \subtle{\code{GET /api/v1/query\_range}\enspace $\cdot$\enspace \code{avg\_over\_time(temperature[5m])}}
+    \begin{diagram}{44}
+      \node[labelleft] at (0,10) {Główny};
+      \node[lane] at (0,15) {runtime Tokio};
+      \node[labelleft] at (0,32) {QueryRuntime};
+      \draw[track] (29,11)--(143,11);
+      \draw[track] (29,33)--(143,33);
+      \node[box,minimum width=30mm] (parse) at (45,11) {HTTP i parser};
+      \node[quiet,minimum width=42mm] (wait) at (86,11) {\code{.await} na wynik};
+      \node[box,minimum width=29mm] (resp) at (128,11) {odpowiedź};
+      \node[strong,minimum width=26mm] (read) at (45,33) {odczyt};
+      \node[strong,minimum width=33mm] (calc) at (86,33) {agregacja};
+      \node[strong,minimum width=30mm] (json) at (128,33) {JSON};
+      \draw[flow] (parse.south)--node[caption,right,fill=white]{\code{spawn}}(read.north);
+      \draw[flow] (read)--(calc);
+      \draw[flow] (calc)--(json);
+      \draw[back] (json.north)--node[caption,left,fill=white]{bajty}(resp.south);
+    \end{diagram}
+    \pointofslide{Gdy zadanie HTTP czeka na wynik, jego wątek może obsłużyć inne żądanie. Synchroniczny odczyt zajmuje wątek z puli zapytań.}
+    \note{\cue{Hubert \enspace 15:00--17:00}
+      Grafana wysyła zapytanie zakresowe. Na głównym
+      runtime Tokio działa serwer Axum. Tam sprawdzamy parametry i parsujemy PromQL.
+      QueryExecutor ma uchwyt do osobnego, wielowątkowego runtime'u. Przekazuje
+      mu funkcję z danymi zapytania. Po spawn zadanie HTTP czeka na JoinHandle.
+      Odczyt i obliczenia są synchroniczne, więc zajmują wątek aż do powrotu funkcji.
+      Zapytanie korzysta z jednego wątku wykonawczego. Wiele wątków służy do obsługi
+      różnych zapytań. Wcześniejsza wersja używała spawn\_blocking.}
+  }
+  \only<2>{%
+    \frametitle{Gdzie w tym czasie trafia zapis?}
+    \begin{diagram}{49}
+      \node[labelleft] at (0,4) {Główny runtime Tokio};
+      \node[box,minimum width=30mm] (decode) at (16,15) {Remote Write};
+      \node[box,minimum width=32mm] (db) at (56,15) {\code{db.write()}};
+      \node[quiet,minimum width=35mm] (lsn) at (97,15) {\code{wait(lsn).await}};
+      \node[box,minimum width=19mm] (ok) at (134,15) {204};
+      \draw[flow] (decode)--(db);
+      \draw[flow] (db)--(lsn);
+      \draw[flow] (lsn)--(ok);
+      \node[strong,minimum width=37mm] (seg) at (21,37) {\code{segment-flush}};
+      \node[strong,minimum width=34mm] (wal) at (71,37) {\code{wal-flush}};
+      \node[strong,minimum width=33mm] (sync) at (121,37) {\code{wal-sync}};
+      \draw[flow] (48,20.2)--(48,26)--(21,26)--(seg.north);
+      \draw[flow] (63,20.2)--(63,26)--(71,26)--(wal.north);
+      \draw[back] (wal.east)-|(lsn.south);
+      \node[caption] at (21,46) {zrzut do segmentu};
+      \node[caption] at (71,46) {zapis i rotacja WAL};
+      \node[caption] at (121,46) {okresowy \code{sync\_data}};
+    \end{diagram}
+    \pointofslide{Trzy osobne wątki systemowe obsługują pliki. W trybie \code{written} wątek \code{wal-flush} publikuje pozycję zapisu i budzi oczekujące zadania.}
+    \note{\cue{Hubert \enspace 17:00--19:00}
+      Dekompresję, dekodowanie i wywołanie db.write
+      wykonuje wątek głównego runtime'u. Po dopisaniu rekordu i aktualizacji RAM
+      db.write sprawdza próg zrzutu. Gdy próg jest osiągnięty, budzi segment-flush.
+      Rejestrując oczekiwanie na pozycję WAL, zadanie może obudzić wal-flush.
+      Po zapisaniu paczki wątek publikuje jej końcową pozycję. Jedna publikacja
+      może obsłużyć wiele żądań. Wal-sync okresowo synchronizuje plik.
+      Te trzy wątki systemowe działają poza obiema pulami Tokio.}
+  }
+\end{frame}
+
+% Hubert, 19:00--23:00. Przykład liczbowy, a nie wynik pomiaru.
+\begin{frame}
+  \only<1-2>{%
+    \frametitle{Co się stanie z czwartym zapytaniem?}
+    \subtle{Przykładowa konfiguracja\enspace \code{-{}-query-threads 2 -{}-max-queued-queries 1}}
+    \begin{diagram}{42}
+      \node[labelleft] at (0,5) {Semafor};
+      \node[lane] at (26,5) {2 wątki + 1 miejsce w kolejce = 3 pozwolenia};
+      \foreach \x/\q/\desc in {16/Q1/{wątek 1},53/Q2/{wątek 2},90/Q3/{oczekuje}}{
+        \node[caption] at (\x,16) {\desc};
+        \node[strong,minimum width=30mm,minimum height=12mm] at (\x,27) {\q};
+      }
+      \draw[accent,thick] (1,35)--(1,38)--(105,38)--(105,35);
+      \node[caption] at (127,16) {\alt<1>{nowe żądanie}{brak pozwolenia}};
+      \node[quiet,minimum width=29mm,minimum height=12mm] at (127,27) {\alt<1>{Q4\enspace ?}{\textbf{503}}};
+    \end{diagram}
+    \only<1>{\pointofslide{Q1 i Q2 pracują, a Q3 czeka na wolny wątek. Grafana wysyła Q4.\\Czy serwer przyjmie jeszcze jedno zapytanie?}}
+    \only<2>{\pointofslide{\code{try\_acquire\_owned()} od razu zwraca błąd. Q4 dostaje \hi{503}, zanim serwer zleci pracę wątkowi zapytań.}}
+    \note<1>{\cue{Hubert \enspace 19:00--20:00}
+      Załóżmy, że dwa zapytania już pracują,
+      na przykład jedno liczy średnie, a drugie przygotowuje JSON. Trzecie zostało
+      przyjęte i czeka na wątek. Zapytaj, czy czwarte poczeka. Domyślna liczba
+      wątków to połowa dostępnej równoległości, co najmniej jeden.
+      Domyślnie dopuszczamy jeszcze 64 oczekujące zapytania.}
+    \note<2>{\cue{Hubert \enspace 20:00--21:00}
+      Semafor ogranicza łączną liczbę przyjętych
+      zadań. Nie narzuca kolejności wykonania. Sprawdzenie pozwolenia jest
+      nieblokujące. Gdy się powiedzie, przenosimy pozwolenie do zadania.
+      Zostaje zwolnione, gdy zadanie zakończy się lub zostanie usunięte.
+      Co się stanie, jeżeli klient wcześniej zobaczy timeout?}
+  }
+  \only<3>{%
+    \frametitle{Klient dostał 503. Czy wątek jest już wolny?}
+    \subtle{Przykładowy przebieg dla Q3 przy limicie 2\,s. Domyślny limit wynosi 2\,min.}
+    \begin{diagram}{43}
+      \rowline{14}{Zadanie HTTP}
+      \rowline{29}{Zapytanie Q3}
+      \foreach \x/\lab in {34/{0},66/{0{,}8},114/{2{,}0},138/{2{,}6\,s}}{
+        \draw[tick] (\x,7)--(\x,35);
+        \node[caption] at (\x,3) {\lab};
+      }
+      \barstep{34}{114}{14}{pale}{oczekiwanie na wynik}
+      \barstep{34}{66}{29}{ink!7}{w kolejce}
+      \barstep{66}{138}{29}{accent!20}{}
+    \node[font=\footnotesize] at (90,29) {odczyt z dysku};
+      \draw[ink,very thick,dashed] (114,7)--(114,36);
+      \node[font=\small\bfseries,anchor=west,fill=white] at (115,14) {503};
+      \draw[flow] (138,34)--(138,40)--(132,40);
+      \node[caption,anchor=east] at (131,40) {sprawdzenie terminu i zwolnienie pozwolenia};
+    \end{diagram}
+    \pointofslide{Limit obejmuje też kolejkę. \code{abort()} zgłasza anulowanie. Trwający odczyt może się zakończyć dopiero po wysłaniu klientowi błędu \code{timeout}.}
+    \note{\cue{Hubert \enspace 21:00--23:00}
+      Te liczby ilustrują działanie kodu.
+      Po uzyskaniu pozwolenia QueryExecutor wyznacza jeden termin dla oczekiwania
+      i obliczeń. Po 0,8 sekundy zostaje 1,2 sekundy. Zadanie HTTP używa timeout\_at,
+      a po przekroczeniu terminu wywołuje abort na uchwycie zadania.
+      Trwający odczyt synchroniczny może nadal zajmować wątek. Przy pierwszym zwróconym
+      szeregu pętla sprawdza termin i wychodzi. Podczas serializacji sprawdzamy termin po każdych co najmniej 64\,KiB. W tym przykładzie przez dodatkowe 0,6 sekundy pozwolenie
+      pozostaje zajęte.}
+  }
+\end{frame}
+
+% Hubert, 23:00--27:00. src/engine/db.rs i src/engine/segment_flusher.rs
+\begin{frame}{Dwa runtime'y współdzielą jeden magazyn}
+  \only<1>{%
+    \subtle{Zrzut i odczyt korzystają z tej samej blokady \code{Mutex<SegmentStore>}.}
+    \begin{diagram}{43}
+      \rowline{11}{Zrzut}
+      \rowline{24}{Odczyt}
+      \rowline{37}{Zapis}
+      \barstep{34}{58}{11}{accent!20}{bufory}
+      \barstep{59}{103}{11}{accent!20}{segment i WAL}
+      \barstep{49}{103}{24}{ink!7}{czeka na blokadę}
+      \barstep{104}{143}{24}{pale}{dysk i RAM}
+      \barstep{67}{97}{37}{pale}{nowa próbka}
+      \draw[ink,thick,dashed] (103.5,4)--(103.5,42);
+      \node[caption,anchor=west,fill=white] at (105,7) {zwolnienie};
+      \node[caption,anchor=west,fill=white] at (105,12) {blokady};
+    \end{diagram}
+    \pointofslide{Podczas zapisu segmentu można już dopisywać próbki do RAM. Odczyt czeka, aż próbki przejęte z buforów będą dostępne w segmencie.}}
+  \only<2>{%
+    \subtle{Co się stanie, jeśli zapisy napływają szybciej, niż dysk opróżnia bufor?}
+    \begin{diagram}{43}
+      \draw[flow] (3,24)--(142,24);
+      \path[fill=pale,draw=accent] (4,17) rectangle (34,23);
+      \path[fill=accent!25,draw=accent] (34,17) rectangle (124,23);
+      \path[fill=ink!15,draw=ink] (124,17) rectangle (139,23);
+      \foreach \x/\num in {4/0,34/{100\,000},124/{400\,000}}{
+        \draw[ink,thick] (\x,14)--(\x,26);
+        \node[font=\small\bfseries] at (\x,10) {\num};
+      }
+      \node[caption] at (34,34) {wybudzenie wątku\\\code{segment-flush}};
+      \node[caption] at (124,34) {odmowa przyjęcia\\kolejnej paczki};
+      \node[font=\footnotesize] at (79,20) {zapis może trwać w trakcie zrzutu};
+    \end{diagram}
+    \pointofslide{Przy 400\,000 buforowanych próbek kolejny zapis dostaje \hi{503} i \code{Retry-After: 1}. Baza sprawdza limit przed przyjęciem paczki.}}
+  \note<1>{\cue{Hubert \enspace 23:00--25:00}
+    Wątek segment-flush przejmuje blokadę magazynu.
+    Na czas ustalenia granicy WAL i zmiany generacji wątek uzyskuje wyłączną blokadę generacji. Czeka przy tym na zakończenie trwających zapisów. Następnie wątek przejmuje wektory próbek osobno dla każdego szeregu.
+    W trakcie zapisu pliku nowa paczka może już trafiać do RAM.
+    Zapytanie zajmuje blokadę magazynu na czas odczytu segmentów i dołączenia RAM.
+    Blokada chroni przed luką, ale serializuje też tę część dwóch odczytów.}
+  \note<2>{\cue{Hubert \enspace 25:00--27:00}
+    Pokazujemy domyślne progi liczone w próbkach.
+    Zrzut może też ruszyć z zegara. Próbki przejęte przez wątek nadal liczą się
+    do limitu, dopóki zapis segmentu nie zakończy się sukcesem.
+    Gdy mamy 399\,999 próbek, paczka może zwiększyć licznik powyżej 400\,000.
+    Kolejne żądanie zobaczy przeciążenie. Retry-After sugeruje ponowienie za sekundę.
+    Ograniczenia liczby zapytań i próbek chronią dwa różne zasoby.}
+\end{frame}
+
+% Hubert, 27:00--30:00. Możliwy przeplot, wyprowadzony z kolejności blokad.
+\begin{frame}
+  \only<1-2>{%
+    \frametitle{Która wartość wygra po restarcie?}
+    \subtle{Analiza kodu\enspace $\cdot$\enspace Ten sam szereg i czas 3\,s. A wysyła 9\,$^\circ$C, B wysyła 10\,$^\circ$C.}
+    \begin{diagram}{42}
+      \rowline{12}{Klient A}
+      \rowline{26}{Klient B}
+      \foreach \x/\id in {46/1,74/2,101/3,129/4}{
+        \node[caption] at (\x,3) {krok \id};
+      }
+      \barstep{34}{58}{12}{pale}{WAL 9}
+      \barstep{62}{86}{26}{pale}{WAL 10}
+      \barstep{89}{113}{26}{accent!25}{RAM 10}
+      \barstep{116}{142}{12}{ink!8}{pomiń 9}
+      \draw[flow] (46,18)--(46,21)--(60,26);
+      \draw[flow] (101,20.5)--(101,17)--(114,12);
+      \node[font=\small,anchor=west,inner sep=0pt] at (0,38) {Przed awarią\enspace \hi{10\,$^\circ$C}};
+      \node[font=\small,anchor=west,inner sep=0pt] at (75,38) {Po restarcie\enspace \alt<1>{\hi{?}}{\hi{9\,$^\circ$C}}};
+    \end{diagram}
+    \only<1>{\pointofslide{Oba żądania zakończyły się w trybie \code{written}. Proces pada przed zrzutem. Co zwróci odczyt po restarcie?}}
+    \only<2>{\pointofslide{W RAM pierwsza była próbka B, a w WAL pierwsza była A. Przy równych znacznikach czasu baza zachowuje pierwszą napotkaną wartość.}}
+  }
+  \only<3>{%
+    \frametitle{Dlaczego kolejność może się zmienić?}
+    \subtle{Uproszczony fragment \code{DbShared::write\_batch} dla istniejącego szeregu}
+    \begin{diagram}{42}
+      \fill[pale] (0,2) rectangle (86,40);
+      \rustline{7}{self.wal\_writer.append(...)}{kolejność w WAL}
+      \draw[accent,thick,dashed] (1,16)--(84,16);
+      \node[lane,text=accent,font=\footnotesize\bfseries] at (89,16) {tu B może wyprzedzić A};
+      \rustline{25}{let mut series = series.lock();}{blokada szeregu}
+      \rustline{34}{series.append(s)}{kolejność w RAM}
+    \end{diagram}
+    \pointofslide{Aby po restarcie odczytać tę samą wartość, trzeba uzgodnić kolejność zapisów do danego szeregu w WAL i RAM.}}
+  \note<1>{\cue{Hubert \enspace 27:00--28:15}
+    Zakładamy istniejący szereg z ostatnim czasem
+    wcześniejszym niż 3 sekundy. Zapis A dodaje swój rekord do WAL i zatrzymuje
+    się przed wejściem do sekcji chronionej blokadą szeregu. B zdąży wykonać
+    obie operacje. A po wznowieniu pomija duplikat. Oba wpisy trafiły do pliku.
+    Zapytaj o wynik restartu. To możliwy przeplot wynikający z kodu.}
+  \note<2>{\cue{Hubert \enspace 28:15--29:00}
+    Powiąż wynik z regułą pokazaną przez Jana.
+    Odtwarzanie stosuje ten sam warunek do próbek w innej kolejności.
+    Pierwsza wartość z WAL zostaje w szeregu, druga odpada jako duplikat.}
+  \note<3>{\cue{Hubert \enspace 29:00--30:00}
+    Oba żądania mogą jednocześnie trzymać współdzieloną blokadę generacji.
+    Blokada bufora WAL zostaje zwolniona przed uzyskaniem blokady szeregu.
+    Rozdzielenie
+    runtime'ów ogranicza liczbę zadań zajmujących wątki, a osobne blokady chronią
+    pojedyncze operacje. Do uzyskania tego samego wyniku po restarcie potrzeba
+    dodatkowo zgodnej kolejności dla danego szeregu. Zakończ tutaj.
+    Na pytanie o możliwą poprawkę przejdź do slajdu zapasowego.}
+\end{frame}
+
+\appendix
+\setbeamertemplate{footline}{}
+\begin{frame}[noframenumbering]{Jak uzgodnić kolejność zapisów?}
+  \subtle{Slajd zapasowy\enspace $\cdot$\enspace Projekt wersji docelowej}
+  \begin{diagram}{40}
+    \node[quiet,minimum width=21mm] (a) at (12,11) {A $\to$ 9};
+    \node[quiet,minimum width=21mm] (b) at (12,30) {B $\to$ 10};
+    \node[box,minimum width=30mm] (q) at (47,20) {kolejka\\A, B};
+    \node[strong,minimum width=36mm] (w) at (88,20) {jeden wątek\\zapisu};
+    \node[box,minimum width=25mm] (wal) at (130,11) {WAL 9};
+    \node[box,minimum width=25mm] (ram) at (130,30) {RAM 9};
+    \draw[flow] (a.east)--(q.north west);
+    \draw[flow] (b.east)--(q.south west);
+    \draw[flow] (q)--(w);
+    \draw[flow] (w.east)--(wal.west);
+    \draw[flow] (wal)--(ram);
+  \end{diagram}
+  \pointofslide{Wątek pobiera paczki z kolejki i stosuje zaakceptowane zmiany w tej samej kolejności w WAL i RAM. Dla A przed B oba odczyty zwrócą \hi{9\,$^\circ$C}.}
+  \note{\cue{Slajd zapasowy} Dekodowanie pozostaje równoległe. Jeden wątek pobiera
+    paczki z ograniczonej kolejki, sprawdza czas względem szeregu i dopiero wtedy
+    dodaje zaakceptowane zmiany do WAL i pamięci. Zaletą jest jedna kolejność,
+    kosztem możliwe ograniczenie przepustowości. Do sprawdzenia projektu warto
+    wymusić barierami kolejność A przed B, porównać odczyt z RAM i po restarcie
+    oraz powtórzyć test dla B przed A.}
+\end{frame}
+\end{document}
