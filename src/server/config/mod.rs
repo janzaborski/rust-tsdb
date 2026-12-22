@@ -7,7 +7,6 @@ use crate::server::engine_metrics::DEFAULT_ENGINE_METRICS_INTERVAL;
 
 pub use query_config::{
     DEFAULT_MAX_QUEUED_QUERIES, DEFAULT_QUERY_QUEUE_TIMEOUT, DEFAULT_QUERY_TIMEOUT, QueryConfig,
-    QueryConfigBuilder,
 };
 
 #[derive(Clone, Debug)]

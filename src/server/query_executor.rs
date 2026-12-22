@@ -12,6 +12,7 @@ use crate::server::QueryConfig;
 pub struct QueryRuntime {
     runtime: Option<Runtime>,
     query_slots: QuerySlots,
+    cancel_all: CancellationToken,
     query_timeout: Duration,
 }
 
@@ -70,6 +71,7 @@ impl QueryRuntime {
         Ok(Self {
             runtime: Some(runtime),
             query_slots: QuerySlots::new(query_config),
+            cancel_all: CancellationToken::new(),
             query_timeout: query_config.query_timeout,
         })
     }
@@ -92,6 +94,7 @@ impl Drop for QueryRuntime {
 pub struct QueryExecutor {
     query_runtime_handle: Handle,
     query_slots: QuerySlots,
+    cancel_all: CancellationToken,
     query_timeout: Duration,
 }
 
@@ -122,6 +125,7 @@ impl QueryExecutor {
         Self {
             query_runtime_handle: runtime.handle().clone(),
             query_slots: query_runtime.query_slots.clone(),
+            cancel_all: query_runtime.cancel_all.clone(),
             query_timeout: query_runtime.query_timeout,
         }
     }
@@ -132,7 +136,7 @@ impl QueryExecutor {
         T: Send + 'static,
     {
         let query_slot = self.query_slots.acquire().await?;
-        let cancellation = CancellationToken::new();
+        let cancellation = self.cancel_all.child_token();
         let _cancel_on_drop = cancellation.clone().drop_guard();
 
         let join_handle = self.query_runtime_handle.spawn(async move {
@@ -150,5 +154,10 @@ impl QueryExecutor {
             }),
             Err(_elapsed) => Err(QueryExecutorError::TimedOut),
         }
+    }
+
+    pub(crate) fn shut_down(&self) {
+        self.query_slots.running.close();
+        self.cancel_all.cancel();
     }
 }

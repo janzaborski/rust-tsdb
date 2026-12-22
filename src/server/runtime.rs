@@ -94,8 +94,16 @@ impl ServerRuntime {
             shutdown_token.clone(),
         ));
 
+        let stop_serving = {
+            let shutdown_token = shutdown_token.clone();
+            let query_executor = query_runtime.executor();
+            async move {
+                shutdown_token.cancelled().await;
+                query_executor.shut_down();
+            }
+        };
         let served = axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
+            .with_graceful_shutdown(stop_serving)
             .await;
 
         shutdown_token.cancel();

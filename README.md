@@ -48,9 +48,9 @@ help output.
 
 ## Shutdown and failures
 
-On Ctrl-C or `SIGTERM` the server stops accepting connections, finishes
-in-flight requests, and flushes all buffered samples to a data segment before
-it exits.
+On Ctrl-C or `SIGTERM` the server stops accepting connections, cancels running
+and waiting queries (they get `503`), finishes in-flight writes, and flushes all
+buffered samples to a data segment before it exits.
 
 If writing a data segment fails, the database stops serving: writes, queries
 and `/readyz` return `503 Service Unavailable` until the process is restarted.
