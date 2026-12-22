@@ -12,8 +12,9 @@ use tsdb::{
     ApiConfig, DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES, DEFAULT_DURABILITY,
     DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
     DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_QUEUED_QUERIES,
-    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS, DEFAULT_QUERY_TIMEOUT,
-    DEFAULT_SEGMENT_FLUSH_INTERVAL, DbConfig, ServerConfig, ServerRuntime,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS, DEFAULT_QUERY_QUEUE_TIMEOUT,
+    DEFAULT_QUERY_TIMEOUT, DEFAULT_SEGMENT_FLUSH_INTERVAL, DbConfig, QueryConfig, ServerConfig,
+    ServerRuntime,
 };
 
 const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:9090";
@@ -69,6 +70,20 @@ struct Args {
     #[arg(long)]
     query_threads: Option<NonZeroUsize>,
 
+    /// Longest a query may wait for a query thread, e.g. 10s. Longer ones get 503.
+    /// Use 0 to wait as long as the client does.
+    #[arg(long, default_value_t = humantime::Duration::from(DEFAULT_QUERY_QUEUE_TIMEOUT))]
+    query_queue_timeout: humantime::Duration,
+
+    /// Longest a query may run once it has a thread, e.g. 2m.
+    /// Longer ones get 503 with errorType "timeout".
+    #[arg(
+        long,
+        value_parser = parse_nonzero_duration,
+        default_value_t = humantime::Duration::from(DEFAULT_QUERY_TIMEOUT)
+    )]
+    query_timeout: humantime::Duration,
+
     /// Largest request body accepted on any endpoint, as received
     /// (still compressed for remote write). Larger requests get 413.
     #[arg(long, default_value_t = DEFAULT_MAX_REQUEST_BODY_BYTES)]
@@ -83,15 +98,6 @@ struct Args {
     /// Use 0 to refuse any query that finds every thread busy.
     #[arg(long, default_value_t = DEFAULT_MAX_QUEUED_QUERIES)]
     max_queued_queries: usize,
-
-    /// Longest a query may take, waiting for a thread included, e.g. 2m.
-    /// Longer ones get 503 with errorType "timeout".
-    #[arg(
-        long,
-        value_parser = parse_nonzero_duration,
-        default_value_t = humantime::Duration::from(DEFAULT_QUERY_TIMEOUT)
-    )]
-    query_timeout: humantime::Duration,
 
     /// Size at which the active WAL segment is closed and a new one started.
     #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_SEGMENT_MAX_BYTES)]
@@ -199,16 +205,23 @@ impl Args {
             .build()
     }
 
-    fn server_config(&self) -> ServerConfig {
-        let mut server_config_builder = ServerConfig::builder(&self.listen)
-            .api_config(self.api_config())
-            .engine_metrics_interval(self.engine_metrics_interval.into())
+    fn query_config(&self) -> QueryConfig {
+        let mut query_config_builder = QueryConfig::builder()
             .max_queued_queries(self.max_queued_queries)
+            .query_queue_timeout(self.query_queue_timeout.into())
             .query_timeout(self.query_timeout.into());
         if let Some(query_threads) = self.query_threads {
-            server_config_builder = server_config_builder.query_threads(query_threads);
+            query_config_builder = query_config_builder.query_threads(query_threads);
         }
-        server_config_builder.build()
+        query_config_builder.build()
+    }
+
+    fn server_config(&self) -> ServerConfig {
+        ServerConfig::builder(&self.listen)
+            .api_config(self.api_config())
+            .query_config(self.query_config())
+            .engine_metrics_interval(self.engine_metrics_interval.into())
+            .build()
     }
 }
 

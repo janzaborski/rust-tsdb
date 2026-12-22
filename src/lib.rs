@@ -15,6 +15,6 @@ pub use server::api::{
 pub use server::engine_metrics::{DEFAULT_ENGINE_METRICS_INTERVAL, run_engine_metrics};
 pub use server::query_executor::{QueryExecutor, QueryRuntime};
 pub use server::{
-    DEFAULT_MAX_QUEUED_QUERIES, DEFAULT_QUERY_TIMEOUT, ServerConfig, ServerConfigBuilder,
-    ServerError, ServerRuntime,
+    DEFAULT_MAX_QUEUED_QUERIES, DEFAULT_QUERY_QUEUE_TIMEOUT, DEFAULT_QUERY_TIMEOUT, QueryConfig,
+    ServerConfig, ServerConfigBuilder, ServerError, ServerRuntime,
 };

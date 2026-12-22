@@ -41,7 +41,8 @@ pub(super) fn query_executor_error_status(query_executor_error: &QueryExecutorEr
     match query_executor_error {
         QueryExecutorError::ShutDown
         | QueryExecutorError::Overloaded
-        | QueryExecutorError::TimedOut => StatusCode::SERVICE_UNAVAILABLE,
+        | QueryExecutorError::TimedOut
+        | QueryExecutorError::QueueTimedOut => StatusCode::SERVICE_UNAVAILABLE,
         QueryExecutorError::Panicked => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

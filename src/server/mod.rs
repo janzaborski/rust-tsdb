@@ -5,6 +5,7 @@ pub(crate) mod query_executor;
 mod runtime;
 
 pub use config::{
-    DEFAULT_MAX_QUEUED_QUERIES, DEFAULT_QUERY_TIMEOUT, ServerConfig, ServerConfigBuilder,
+    DEFAULT_MAX_QUEUED_QUERIES, DEFAULT_QUERY_QUEUE_TIMEOUT, DEFAULT_QUERY_TIMEOUT, QueryConfig,
+    ServerConfig, ServerConfigBuilder,
 };
 pub use runtime::{ServerError, ServerRuntime};

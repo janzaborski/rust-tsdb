@@ -1,43 +1,75 @@
-use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::thread::available_parallelism;
 use std::time::Duration;
 
 use thiserror::Error;
 use tokio::runtime::{Builder, Handle, Runtime};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::query::QueryDeadline;
+use crate::server::QueryConfig;
 
-pub fn default_query_threads() -> NonZeroUsize {
-    let cpus = available_parallelism().map_or(1, NonZeroUsize::get);
-    NonZeroUsize::new(cpus / 2).unwrap_or(NonZeroUsize::MIN)
-}
-
-/// Runtime running queries
 pub struct QueryRuntime {
     runtime: Option<Runtime>,
-    admitted_queries: Arc<Semaphore>,
+    query_slots: QuerySlots,
     query_timeout: Duration,
 }
 
+#[derive(Clone, Debug)]
+struct QuerySlots {
+    admitted: Arc<Semaphore>,
+    running: Arc<Semaphore>,
+    queue_timeout: Option<Duration>,
+}
+
+struct QuerySlot {
+    _admitted: OwnedSemaphorePermit,
+    _running: OwnedSemaphorePermit,
+}
+
+impl QuerySlots {
+    fn new(query_config: &QueryConfig) -> Self {
+        let query_threads = query_config.query_threads.get();
+        let admitted = query_threads.saturating_add(query_config.max_queued_queries);
+        let queue_timeout = query_config.query_queue_timeout;
+        Self {
+            admitted: Arc::new(Semaphore::new(admitted.min(Semaphore::MAX_PERMITS))),
+            running: Arc::new(Semaphore::new(query_threads)),
+            queue_timeout: (!queue_timeout.is_zero()).then_some(queue_timeout),
+        }
+    }
+
+    async fn acquire(&self) -> Result<QuerySlot, QueryExecutorError> {
+        let admitted = Arc::clone(&self.admitted)
+            .try_acquire_owned()
+            .map_err(|_| QueryExecutorError::Overloaded)?;
+
+        let thread_available = Arc::clone(&self.running).acquire_owned();
+        let running = match self.queue_timeout {
+            Some(queue_timeout) => tokio::time::timeout(queue_timeout, thread_available)
+                .await
+                .map_err(|_elapsed| QueryExecutorError::QueueTimedOut)?,
+            None => thread_available.await,
+        }
+        .map_err(|_closed| QueryExecutorError::ShutDown)?;
+
+        Ok(QuerySlot {
+            _admitted: admitted,
+            _running: running,
+        })
+    }
+}
+
 impl QueryRuntime {
-    pub fn build(
-        query_threads: NonZeroUsize,
-        max_queued_queries: usize,
-        query_timeout: Duration,
-    ) -> std::io::Result<Self> {
+    pub fn build(query_config: &QueryConfig) -> std::io::Result<Self> {
         let runtime = Builder::new_multi_thread()
-            .worker_threads(query_threads.get())
+            .worker_threads(query_config.query_threads.get())
             .thread_name("query")
             .build()?;
 
-        let admitted_queries = query_threads.get().saturating_add(max_queued_queries);
-
         Ok(Self {
             runtime: Some(runtime),
-            admitted_queries: Arc::new(Semaphore::new(admitted_queries)),
-            query_timeout,
+            query_slots: QuerySlots::new(query_config),
+            query_timeout: query_config.query_timeout,
         })
     }
 
@@ -58,7 +90,7 @@ impl Drop for QueryRuntime {
 #[derive(Clone, Debug)]
 pub struct QueryExecutor {
     query_runtime_handle: Handle,
-    admitted_queries: Arc<Semaphore>,
+    query_slots: QuerySlots,
     query_timeout: Duration,
 }
 
@@ -73,6 +105,9 @@ pub(crate) enum QueryExecutorError {
     #[error("too many queries running or waiting; retry later")]
     Overloaded,
 
+    #[error("query waited too long for a free thread; retry later")]
+    QueueTimedOut,
+
     #[error("query timed out")]
     TimedOut,
 }
@@ -85,30 +120,24 @@ impl QueryExecutor {
             .expect("present until dropped");
         Self {
             query_runtime_handle: runtime.handle().clone(),
-            admitted_queries: Arc::clone(&query_runtime.admitted_queries),
+            query_slots: query_runtime.query_slots.clone(),
             query_timeout: query_runtime.query_timeout,
         }
     }
 
-    /// Runs `query_work` on a query runtime worker and waits for its result, for
-    /// at most the query timeout. The deadline covers waiting for a thread too,
-    /// and is passed to `query_work` so it can stop itself once the caller is gone.
     pub(crate) async fn run<T, F>(&self, query_work: F) -> Result<T, QueryExecutorError>
     where
         F: FnOnce(QueryDeadline) -> T + Send + 'static,
         T: Send + 'static,
     {
-        let admission_permit = Arc::clone(&self.admitted_queries)
-            .try_acquire_owned()
-            .map_err(|_| QueryExecutorError::Overloaded)?;
+        let query_slot = self.query_slots.acquire().await?;
         let deadline = QueryDeadline::after(self.query_timeout);
 
-        let mut join_handle = self.query_runtime_handle.spawn(async move {
-            let _admission_permit = admission_permit;
+        let join_handle = self.query_runtime_handle.spawn(async move {
+            let _query_slot = query_slot;
             query_work(deadline)
         });
-
-        match tokio::time::timeout_at(deadline.instant().into(), &mut join_handle).await {
+        match tokio::time::timeout_at(deadline.instant().into(), join_handle).await {
             Ok(joined) => joined.map_err(|join_error| {
                 if join_error.is_panic() {
                     QueryExecutorError::Panicked
@@ -116,10 +145,7 @@ impl QueryExecutor {
                     QueryExecutorError::ShutDown
                 }
             }),
-            Err(_elapsed) => {
-                join_handle.abort();
-                Err(QueryExecutorError::TimedOut)
-            }
+            Err(_elapsed) => Err(QueryExecutorError::TimedOut),
         }
     }
 }

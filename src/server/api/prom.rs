@@ -266,7 +266,9 @@ fn query_error(query_error: &QueryError) -> Response {
 
 fn query_executor_error(query_executor_error: &QueryExecutorError) -> Response {
     match query_executor_error {
-        QueryExecutorError::TimedOut => timeout_error(query_executor_error.to_string()),
+        QueryExecutorError::TimedOut | QueryExecutorError::QueueTimedOut => {
+            timeout_error(query_executor_error.to_string())
+        }
         QueryExecutorError::ShutDown
         | QueryExecutorError::Overloaded
         | QueryExecutorError::Panicked => error(

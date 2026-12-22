@@ -39,15 +39,13 @@ impl ServerRuntime {
         let ServerConfig {
             listen_address,
             api_config,
-            query_threads,
+            query_config,
             engine_metrics_interval,
-            max_queued_queries,
-            query_timeout,
         } = server_config;
 
         let db = Arc::new(Db::open(db_config)?);
         let listener = TcpListener::bind(&listen_address).await?;
-        let query_runtime = QueryRuntime::build(query_threads, max_queued_queries, query_timeout)?;
+        let query_runtime = QueryRuntime::build(&query_config)?;
         let router = router(Arc::clone(&db), api_config, query_runtime.executor());
 
         Ok(Self {
