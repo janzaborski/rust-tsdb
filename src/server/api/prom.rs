@@ -1,10 +1,9 @@
 use super::ApiConfig;
 use super::status::{query_error_status, query_executor_error_status};
-use crate::query::QueryDeadline;
 use crate::server::query_executor::{QueryExecutor, QueryExecutorError};
 use crate::{
     Db, QueryError,
-    query::{self, EvaluateError},
+    query::{self, Cancelled, EvaluateError, check_cancelled},
 };
 use axum::{
     Json,
@@ -24,6 +23,7 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+use tokio_util::sync::CancellationToken;
 
 pub async fn instant_get(
     State(db): State<Arc<Db>>,
@@ -145,7 +145,7 @@ async fn discover(
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     let result = query_executor
-        .run(move |deadline| {
+        .run(move |cancellation| {
             let mut values = if selectors.is_empty() {
                 let mut values = db.catalog(name.as_deref());
                 values.sort_unstable();
@@ -168,17 +168,16 @@ async fn discover(
             if limit > 0 {
                 values.truncate(limit);
             }
-            success_body(&values, deadline)
+            success_body(&values, &cancellation)
         })
         .await;
     match result {
-        Ok(Some(body)) => json_response(body),
-        Ok(None) => timeout_error("query timed out".into()),
+        Ok(Ok(body)) => json_response(body),
+        Ok(Err(Cancelled)) => cancelled_error(),
         Err(query_executor_error_value) => query_executor_error(&query_executor_error_value),
     }
 }
 
-/// A Prometheus API error body. `errorType` follows the status code.
 fn error(status: StatusCode, message: String) -> Response {
     let error_type = match status {
         StatusCode::BAD_REQUEST => "bad_data",
@@ -189,8 +188,6 @@ fn error(status: StatusCode, message: String) -> Response {
     error_with_type(status, error_type, message)
 }
 
-/// Prometheus reports a timeout as 503 like other unavailability, but with its own
-/// `errorType`, so clients can tell "too slow" from "not serving".
 fn timeout_error(message: String) -> Response {
     error_with_type(StatusCode::SERVICE_UNAVAILABLE, "timeout", message)
 }
@@ -203,17 +200,19 @@ fn error_with_type(status: StatusCode, error_type: &str, message: String) -> Res
         .into_response()
 }
 
-#[derive(Serialize)]
-struct Success<'a, T> {
-    status: &'static str,
-    data: &'a T,
-}
-
-fn success_body(data: &impl Serialize, deadline: QueryDeadline) -> Option<Bytes> {
-    let mut writer = DeadlineWriter {
+fn success_body(
+    data: &impl Serialize,
+    cancellation: &CancellationToken,
+) -> Result<Bytes, Cancelled> {
+    #[derive(Serialize)]
+    struct Success<'a, T> {
+        status: &'static str,
+        data: &'a T,
+    }
+    let mut writer = CancellableWriter {
         bytes: Vec::new(),
         written_since_check: 0,
-        deadline,
+        cancellation,
     };
     match serde_json::to_writer(
         &mut writer,
@@ -222,30 +221,28 @@ fn success_body(data: &impl Serialize, deadline: QueryDeadline) -> Option<Bytes>
             data,
         },
     ) {
-        Ok(()) => Some(writer.bytes.into()),
-        Err(error) if error.io_error_kind() == Some(io::ErrorKind::TimedOut) => None,
-        Err(error) => unreachable!("serializing to memory only fails on the deadline: {error}"),
+        Ok(()) => Ok(writer.bytes.into()),
+        Err(error) if error.is_io() => Err(Cancelled),
+        Err(error) => unreachable!("query results always serialize: {error}"),
     }
 }
 
-struct DeadlineWriter {
+struct CancellableWriter<'a> {
     bytes: Vec<u8>,
     written_since_check: usize,
-    deadline: QueryDeadline,
+    cancellation: &'a CancellationToken,
 }
 
-impl DeadlineWriter {
+impl CancellableWriter<'_> {
     const CHECK_EVERY_BYTES: usize = 64 << 10;
 }
 
-impl io::Write for DeadlineWriter {
+impl io::Write for CancellableWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.written_since_check += bytes.len();
         if self.written_since_check >= Self::CHECK_EVERY_BYTES {
             self.written_since_check = 0;
-            if self.deadline.is_exceeded() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
+            check_cancelled(self.cancellation).map_err(io::Error::other)?;
         }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -260,13 +257,17 @@ fn json_response(body: Bytes) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
+fn cancelled_error() -> Response {
+    query_executor_error(&QueryExecutorError::ShutDown)
+}
+
 fn query_error(query_error: &QueryError) -> Response {
     error(query_error_status(query_error), query_error.to_string())
 }
 
 fn query_executor_error(query_executor_error: &QueryExecutorError) -> Response {
     match query_executor_error {
-        QueryExecutorError::TimedOut | QueryExecutorError::QueueTimedOut => {
+        QueryExecutorError::QueueTimedOut | QueryExecutorError::TimedOut => {
             timeout_error(query_executor_error.to_string())
         }
         QueryExecutorError::ShutDown
@@ -285,7 +286,7 @@ fn evaluate_error(evaluate_error: &EvaluateError) -> Response {
             error(StatusCode::UNPROCESSABLE_ENTITY, message.clone())
         }
         EvaluateError::Query(query_error_value) => query_error(query_error_value),
-        EvaluateError::TimedOut => timeout_error(evaluate_error.to_string()),
+        EvaluateError::Cancelled(Cancelled) => cancelled_error(),
     }
 }
 async fn run(
@@ -331,15 +332,15 @@ async fn run(
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     match query_executor
-        .run(move |deadline| {
+        .run(move |cancellation| {
             let evaluation_range = query::EvaluationRange {
                 start,
                 end,
                 step,
                 instant,
             };
-            query::evaluate(&db, expr, evaluation_range, lookback_ms, deadline)
-                .and_then(|data| success_body(&data, deadline).ok_or(EvaluateError::TimedOut))
+            let data = query::evaluate(&db, expr, evaluation_range, lookback_ms, &cancellation)?;
+            Ok(success_body(&data, &cancellation)?)
         })
         .await
     {
@@ -348,7 +349,6 @@ async fn run(
         Err(query_executor_error_value) => query_executor_error(&query_executor_error_value),
     }
 }
-
 pub async fn buildinfo() -> Json<serde_json::Value> {
     Json(
         json!({"status":"success","data":{"version":env!("CARGO_PKG_VERSION"),"revision":"","branch":"","buildUser":"tsdb","buildDate":"","goVersion":""}}),

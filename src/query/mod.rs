@@ -3,7 +3,7 @@ use crate::{
     model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange},
 };
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub enum Expr {
@@ -357,22 +357,19 @@ pub enum EvaluateError {
     Query(#[from] QueryError),
 
     /// The query ran past its deadline and stopped.
-    #[error("query timed out")]
-    TimedOut,
+    #[error(transparent)]
+    Cancelled(#[from] Cancelled),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct QueryDeadline(Instant);
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("query cancelled")]
+pub struct Cancelled;
 
-impl QueryDeadline {
-    pub(crate) fn after(timeout: Duration) -> Self {
-        Self(Instant::now() + timeout)
-    }
-    pub(crate) fn instant(self) -> Instant {
-        self.0
-    }
-    pub(crate) fn is_exceeded(self) -> bool {
-        Instant::now() >= self.0
+pub(crate) fn check_cancelled(cancellation: &CancellationToken) -> Result<(), Cancelled> {
+    if cancellation.is_cancelled() {
+        Err(Cancelled)
+    } else {
+        Ok(())
     }
 }
 
@@ -389,7 +386,7 @@ pub(crate) fn evaluate(
     expr: Expr,
     evaluation_range: EvaluationRange,
     lookback_ms: u64,
-    deadline: QueryDeadline,
+    cancellation: &CancellationToken,
 ) -> Result<Value, EvaluateError> {
     let EvaluationRange {
         start,
@@ -437,9 +434,7 @@ pub(crate) fn evaluate(
             )?;
             let mut points = 0;
             for s in series {
-                if deadline.is_exceeded() {
-                    return Err(EvaluateError::TimedOut);
-                }
+                check_cancelled(cancellation)?;
 
                 if !selector.matches(&s.labels) {
                     continue;
@@ -494,15 +489,29 @@ pub(crate) fn evaluate(
                     .filter(|(key, _)| window.is_none() || *key != "__name__")
                     .map(|(key, value)| (key.into(), json!(value)))
                     .collect();
+
                 result.push(if instant {
-                    json!({"metric":metric,"value":values[0]})
+                    object([("metric", metric.into()), ("value", values.swap_remove(0))])
                 } else {
-                    json!({"metric":metric,"values":values})
+                    object([("metric", metric.into()), ("values", values.into())])
                 });
             }
         }
     }
-    Ok(json!({"resultType":if instant {"vector"} else {"matrix"},"result":result}))
+    let result_type = if instant { "vector" } else { "matrix" };
+    Ok(object([
+        ("resultType", result_type.into()),
+        ("result", result.into()),
+    ]))
+}
+
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(
+        fields
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -531,7 +540,7 @@ mod tests {
                 instant,
             },
             crate::DEFAULT_QUERY_LOOKBACK_MS,
-            QueryDeadline::after(Duration::from_secs(60)),
+            &CancellationToken::new(),
         )
     }
 

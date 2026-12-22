@@ -4,10 +4,11 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
-use crate::query::QueryDeadline;
 use crate::server::QueryConfig;
 
+/// Runtime running queries
 pub struct QueryRuntime {
     runtime: Option<Runtime>,
     query_slots: QuerySlots,
@@ -127,17 +128,19 @@ impl QueryExecutor {
 
     pub(crate) async fn run<T, F>(&self, query_work: F) -> Result<T, QueryExecutorError>
     where
-        F: FnOnce(QueryDeadline) -> T + Send + 'static,
+        F: FnOnce(CancellationToken) -> T + Send + 'static,
         T: Send + 'static,
     {
         let query_slot = self.query_slots.acquire().await?;
-        let deadline = QueryDeadline::after(self.query_timeout);
+        let cancellation = CancellationToken::new();
+        let _cancel_on_drop = cancellation.clone().drop_guard();
 
         let join_handle = self.query_runtime_handle.spawn(async move {
             let _query_slot = query_slot;
-            query_work(deadline)
+            query_work(cancellation)
         });
-        match tokio::time::timeout_at(deadline.instant().into(), join_handle).await {
+
+        match tokio::time::timeout(self.query_timeout, join_handle).await {
             Ok(joined) => joined.map_err(|join_error| {
                 if join_error.is_panic() {
                     QueryExecutorError::Panicked
