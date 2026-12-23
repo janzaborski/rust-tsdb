@@ -1,5 +1,5 @@
 use crate::{
-    engine::{Cancelled, Db, QueryContext, QueryError, query_context},
+    engine::{Cancelled, Db, QueryContext, QueryError},
     model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange},
 };
 use serde_json::{Value, json};

@@ -340,15 +340,15 @@ async fn run(
     let lookback_ms = query_executor.query_config().query_lookback_ms;
 
     match query_executor
-        .run(timeout, move |cancellation| {
+        .run(timeout, move |query_context| {
             let evaluation_range = query::EvaluationRange {
                 start,
                 end,
                 step,
                 instant,
             };
-            let data = query::evaluate(&db, expr, evaluation_range, lookback_ms, &cancellation)?;
-            Ok(success_body(&data, &cancellation)?)
+            let data = query::evaluate(&db, expr, evaluation_range, lookback_ms, &query_context)?;
+            Ok(success_body(&data, &query_context)?)
         })
         .await
     {

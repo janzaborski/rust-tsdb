@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 use tower::ServiceExt;
 use tsdb::{
-    ApiConfig, DEFAULT_MAX_BUFFER_SAMPLES, DEFAULT_MAX_QUEUED_QUERIES, DEFAULT_QUERY_TIMEOUT, Db,
-    DbConfig, QueryExecutor, QueryRuntime, WriteBatch,
+    ApiConfig, DEFAULT_MAX_BUFFER_SAMPLES, Db, DbConfig, QueryConfig, QueryExecutor, QueryRuntime,
+    WriteBatch,
     model::{LabelSet, Sample},
     router,
 };
@@ -28,12 +28,7 @@ fn db_config(path: &Path, buffer_flush_threshold_samples: usize) -> DbConfig {
 /// A real query runtime, like the server's. Keep it alive as long as any router
 /// built from it: queries on a dropped runtime fail with 503 "shut down".
 fn query_runtime() -> QueryRuntime {
-    QueryRuntime::build(
-        NonZeroUsize::MIN,
-        DEFAULT_MAX_QUEUED_QUERIES,
-        DEFAULT_QUERY_TIMEOUT,
-    )
-    .unwrap()
+    QueryRuntime::build(&QueryConfig::new()).unwrap()
 }
 
 #[tokio::test]
@@ -142,10 +137,12 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
     })
     .unwrap();
 
+    let short_runtime =
+        QueryRuntime::build(&QueryConfig::builder().query_lookback_ms(500).build()).unwrap();
     let short = router(
         db.clone(),
-        ApiConfig::builder().query_lookback_ms(500).build(),
-        QueryExecutor::new(&query_runtime),
+        ApiConfig::new(),
+        QueryExecutor::new(&short_runtime),
     );
     for (uri, form, expected) in [
         (
@@ -170,10 +167,12 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
         assert_eq!(body["data"]["result"], expected, "{uri}");
     }
 
+    let exact_runtime =
+        QueryRuntime::build(&QueryConfig::builder().query_lookback_ms(0).build()).unwrap();
     let exact = router(
         db.clone(),
-        ApiConfig::builder().query_lookback_ms(0).build(),
-        QueryExecutor::new(&query_runtime),
+        ApiConfig::new(),
+        QueryExecutor::new(&exact_runtime),
     );
     let (_, body) = request_json(
         &exact,

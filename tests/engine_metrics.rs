@@ -10,8 +10,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tsdb::{
-    ApiConfig, DEFAULT_MAX_QUEUED_QUERIES, DEFAULT_QUERY_TIMEOUT, Db, DbConfig, QueryExecutor,
-    QueryRuntime, router, run_engine_metrics,
+    ApiConfig, Db, DbConfig, QueryConfig, QueryExecutor, QueryRuntime, router, run_engine_metrics,
 };
 
 fn db_config(path: &Path, buffer_flush_threshold_samples: usize) -> DbConfig {
@@ -78,12 +77,7 @@ async fn submit(app: &Router, name: &str, timestamps: &[u64]) -> StatusCode {
 /// A real query runtime, like the server's. Keep it alive as long as any router
 /// built from it: queries on a dropped runtime fail with 503 "shut down".
 fn query_runtime() -> QueryRuntime {
-    QueryRuntime::build(
-        NonZeroUsize::MIN,
-        DEFAULT_MAX_QUEUED_QUERIES,
-        DEFAULT_QUERY_TIMEOUT,
-    )
-    .unwrap()
+    QueryRuntime::build(&QueryConfig::new()).unwrap()
 }
 
 #[tokio::test]

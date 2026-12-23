@@ -1,4 +1,3 @@
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use axum::{
@@ -10,10 +9,7 @@ use serde_json::{Value, json};
 use snap::raw::Encoder;
 use tempfile::TempDir;
 use tower::ServiceExt;
-use tsdb::{
-    ApiConfig, DEFAULT_MAX_QUEUED_QUERIES, DEFAULT_QUERY_TIMEOUT, Db, DbConfig, QueryExecutor,
-    QueryRuntime, router,
-};
+use tsdb::{ApiConfig, Db, DbConfig, QueryConfig, QueryExecutor, QueryRuntime, router};
 
 const WRITE_REQUEST: &str = "application/x-protobuf; proto=prometheus.WriteRequest";
 type Labels<'a> = &'a [(&'a str, &'a [u8])];
@@ -83,12 +79,7 @@ async fn write(
 fn app() -> (TempDir, QueryRuntime, Router) {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(DbConfig::new(dir.path())).unwrap();
-    let query_runtime = QueryRuntime::build(
-        NonZeroUsize::MIN,
-        DEFAULT_MAX_QUEUED_QUERIES,
-        DEFAULT_QUERY_TIMEOUT,
-    )
-    .unwrap();
+    let query_runtime = QueryRuntime::build(&QueryConfig::new()).unwrap();
     let router = router(
         Arc::new(db),
         ApiConfig::new(),

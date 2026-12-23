@@ -11,7 +11,7 @@ use crate::engine::segment_flusher::SegmentFlusher;
 use crate::engine::state::DbStateCell;
 use crate::engine::{
     DbConfig, DbError, DbState, Index, QueryContext, QueryError, Series, SharedIndex, StorageError,
-    WriteError, query_context,
+    WriteError,
 };
 use crate::model::{LabelSet, Matcher, Sample, SeriesId, TimeRange};
 
@@ -418,10 +418,12 @@ impl DbShared {
                 end: range.end,
             });
         }
+        let disk = self.disk.read().unwrap();
         let state = self.db_state();
         if !state.is_running() {
             return Err(QueryError::Unavailable(state));
         }
+
         let series = self.index.series(matchers);
         let ids: Vec<SeriesId> = series.iter().map(|s| s.id).collect();
         let labels: HashMap<LabelSet, SeriesId> = series
@@ -429,7 +431,6 @@ impl DbShared {
             .map(|s| (LabelSet::clone(&s.labels), s.id))
             .collect();
 
-        let disk = self.disk.read().unwrap();
         let mut disk_samples = disk.read(&ids, &labels, range, query_context)?;
         let mut out = Vec::with_capacity(series.len());
         for series in series {
@@ -598,7 +599,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            db.query(&[], TimeRange::new(150, 300)).unwrap(),
+            db.query(&[], TimeRange::new(150, 300), &QueryContext::unlimited())
+                .unwrap(),
             vec![
                 SeriesResult {
                     labels: labels("a"),
@@ -614,7 +616,8 @@ mod tests {
 
         let db = Db::open(db_config(&dir.0, 3)).unwrap();
         assert_eq!(
-            db.query(&[], TimeRange::new(300, 300)).unwrap(),
+            db.query(&[], TimeRange::new(300, 300), &QueryContext::unlimited())
+                .unwrap(),
             vec![
                 SeriesResult {
                     labels: labels("a"),
@@ -638,7 +641,9 @@ mod tests {
 
         let db = Db::open(db_config(&dir.0, 3)).unwrap();
         assert_eq!(
-            db.query(&[], TimeRange::new(0, u64::MAX)).unwrap()[0].samples,
+            db.query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+                .unwrap()[0]
+                .samples,
             vec![
                 Sample::new(100, 1.0),
                 Sample::new(200, 2.0),
@@ -662,7 +667,12 @@ mod tests {
         )
         .unwrap();
         let db = Db::open(db_config(&dir.0, 1)).unwrap();
-        assert_eq!(db.query(&[], TimeRange::new(0, 1)).unwrap().len(), 1);
+        assert_eq!(
+            db.query(&[], TimeRange::new(0, 1), &QueryContext::unlimited())
+                .unwrap()
+                .len(),
+            1
+        );
         drop(db);
 
         let segment = dir.0.join("segment-00000000000000000000.seg");
@@ -695,7 +705,7 @@ mod tests {
             Err(WriteError::Unavailable(DbState::Failed))
         ));
         assert!(matches!(
-            db.query(&[], TimeRange::new(0, 1)),
+            db.query(&[], TimeRange::new(0, 1), &QueryContext::unlimited()),
             Err(QueryError::Unavailable(DbState::Failed))
         ));
         assert!(matches!(
@@ -727,7 +737,7 @@ mod tests {
             Err(WriteError::Unavailable(DbState::Stopped))
         ));
         assert!(matches!(
-            db.query(&[], TimeRange::new(0, 2)),
+            db.query(&[], TimeRange::new(0, 2), &QueryContext::unlimited()),
             Err(QueryError::Unavailable(DbState::Stopped))
         ));
         assert!(matches!(
@@ -744,7 +754,9 @@ mod tests {
         fs::remove_dir_all(dir.0.join("wal")).unwrap();
         let db = Db::open(db_config(&dir.0, 100)).unwrap();
         assert_eq!(
-            db.query(&[], TimeRange::new(0, 2)).unwrap()[0].samples,
+            db.query(&[], TimeRange::new(0, 2), &QueryContext::unlimited())
+                .unwrap()[0]
+                .samples,
             vec![Sample::new(1, 1.0)]
         );
     }
@@ -759,7 +771,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            db.query(&[], TimeRange::new(0, u64::MAX))
+            db.query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
                 .unwrap()
                 .is_empty()
         );
@@ -783,7 +795,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            db.query(&[], TimeRange::new(0, u64::MAX)).unwrap(),
+            db.query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+                .unwrap(),
             vec![SeriesResult {
                 labels: labels("cpu"),
                 samples,
@@ -796,7 +809,7 @@ mod tests {
         let db = TestDb::new();
         let range = TimeRange::new(200, 100);
         assert!(matches!(
-            db.query(&[], range),
+            db.query(&[], range, &QueryContext::unlimited()),
             Err(QueryError::InvalidTimeRange {
                 start: 200,
                 end: 100
@@ -808,14 +821,16 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            db.query(&[], range),
+            db.query(&[], range, &QueryContext::unlimited()),
             Err(QueryError::InvalidTimeRange {
                 start: 200,
                 end: 100
             })
         ));
         assert_eq!(
-            db.query(&[], TimeRange::new(100, 100)).unwrap()[0].samples,
+            db.query(&[], TimeRange::new(100, 100), &QueryContext::unlimited())
+                .unwrap()[0]
+                .samples,
             vec![Sample::new(100, 1.0)]
         );
     }
@@ -863,7 +878,9 @@ mod tests {
             (0, 0, 16, DEFAULT_MAX_BUFFER_SAMPLES.get())
         );
         assert_eq!(db.shared.buffered_samples.load(Ordering::Relaxed), 0);
-        let series = db.query(&[], TimeRange::new(1, 64)).unwrap();
+        let series = db
+            .query(&[], TimeRange::new(1, 64), &QueryContext::unlimited())
+            .unwrap();
         assert_eq!(series.iter().map(|s| s.samples.len()).sum::<usize>(), 128);
     }
 
@@ -891,14 +908,17 @@ mod tests {
                 scope.spawn(|| {
                     start.wait();
                     for _ in 0..256 {
-                        db.query(&[], TimeRange::new(0, u64::MAX)).unwrap();
+                        db.query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+                            .unwrap();
                         thread::yield_now();
                     }
                 });
             }
         });
 
-        let result = db.query(&[], TimeRange::new(0, u64::MAX)).unwrap();
+        let result = db
+            .query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+            .unwrap();
         assert_eq!(result.len(), 1024);
         assert!(result.iter().all(|series| series.samples == samples));
     }

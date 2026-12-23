@@ -34,7 +34,7 @@ metrics! {
     Flushing, "flushing_samples", "gauge", "Detached samples being written to a data segment.";
     Threshold, "buffer_flush_threshold_samples", "gauge", "Sample count that triggers a flush for persistent storage.";
     MaxBuffer, "max_buffer_samples", "gauge", "Active sample count above which writes are refused.";
-    Occupancy, "buffer_occupancy_ratio", "gauge", "Active RAM samples (including those being flushed) divided by the configured flush threshold.";
+    Occupancy, "buffer_occupancy_ratio", "gauge", "Active RAM samples (including those being flushed) divided by the configured maximum buffer size.";
     BufferBytes, "buffered_sample_payload_bytes", "gauge", "Active sample count times the in-memory sample size.";
     Series, "indexed_series", "gauge", "Series registered in the index.";
     Names, "indexed_metric_names", "gauge", "Distinct metric names registered in the index.";

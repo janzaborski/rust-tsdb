@@ -211,7 +211,6 @@ impl Args {
             .max_queued_queries(self.max_queued_queries)
             .query_queue_timeout(self.query_queue_timeout.into())
             .query_timeout(self.query_timeout.into())
-            .query_timeout(self.query_timeout.into())
             .max_query_samples(self.max_query_samples)
             .query_lookback_ms(query_lookback_ms);
 
