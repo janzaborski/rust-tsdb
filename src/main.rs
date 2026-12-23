@@ -197,25 +197,28 @@ impl Args {
     }
 
     fn api_config(&self) -> ApiConfig {
-        let query_lookback_ms =
-            u64::try_from(self.query_lookback.as_millis()).expect("checked by parse_whole_millis");
         ApiConfig::builder()
-            .query_lookback_ms(query_lookback_ms)
             .max_request_body_bytes(self.max_request_body_bytes)
             .max_decompressed_body_bytes(self.max_decompressed_body_bytes)
             .build()
     }
 
     fn query_config(&self) -> QueryConfig {
+        let query_lookback_ms =
+            u64::try_from(self.query_lookback.as_millis()).expect("checked by parse_whole_millis");
+
         let mut query_config_builder = QueryConfig::builder()
             .max_queued_queries(self.max_queued_queries)
             .query_queue_timeout(self.query_queue_timeout.into())
             .query_timeout(self.query_timeout.into())
             .query_timeout(self.query_timeout.into())
-            .max_query_samples(self.max_query_samples);
+            .max_query_samples(self.max_query_samples)
+            .query_lookback_ms(query_lookback_ms);
+
         if let Some(query_threads) = self.query_threads {
             query_config_builder = query_config_builder.query_threads(query_threads);
         }
+
         query_config_builder.build()
     }
 

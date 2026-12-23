@@ -1,4 +1,3 @@
-use super::ApiConfig;
 use super::status::{query_error_status, query_executor_error_status};
 use crate::server::query_executor::{QueryExecutor, QueryExecutorError};
 use crate::{
@@ -26,45 +25,41 @@ use std::{
 
 pub async fn instant_get(
     State(db): State<Arc<Db>>,
-    State(api_config): State<ApiConfig>,
     State(query_executor): State<QueryExecutor>,
     params: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Response {
     match params {
-        Ok(Query(p)) => run(db, query_executor, p, true, api_config.query_lookback_ms).await,
+        Ok(Query(p)) => run(db, query_executor, p, true).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 pub async fn instant_post(
     State(db): State<Arc<Db>>,
-    State(api_config): State<ApiConfig>,
     State(query_executor): State<QueryExecutor>,
     params: Result<Form<HashMap<String, String>>, FormRejection>,
 ) -> Response {
     match params {
-        Ok(Form(p)) => run(db, query_executor, p, true, api_config.query_lookback_ms).await,
+        Ok(Form(p)) => run(db, query_executor, p, true).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 pub async fn range_get(
     State(db): State<Arc<Db>>,
-    State(api_config): State<ApiConfig>,
     State(query_executor): State<QueryExecutor>,
     params: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Response {
     match params {
-        Ok(Query(p)) => run(db, query_executor, p, false, api_config.query_lookback_ms).await,
+        Ok(Query(p)) => run(db, query_executor, p, false).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 pub async fn range_post(
     State(db): State<Arc<Db>>,
-    State(api_config): State<ApiConfig>,
     State(query_executor): State<QueryExecutor>,
     params: Result<Form<HashMap<String, String>>, FormRejection>,
 ) -> Response {
     match params {
-        Ok(Form(p)) => run(db, query_executor, p, false, api_config.query_lookback_ms).await,
+        Ok(Form(p)) => run(db, query_executor, p, false).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -297,7 +292,6 @@ async fn run(
     query_executor: QueryExecutor,
     p: HashMap<String, String>,
     instant: bool,
-    lookback_ms: u64,
 ) -> Response {
     if !db.is_running() {
         return query_error(&QueryError::Unavailable(db.db_state()));
@@ -342,6 +336,9 @@ async fn run(
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
+
+    let lookback_ms = query_executor.query_config().query_lookback_ms;
+
     match query_executor
         .run(timeout, move |cancellation| {
             let evaluation_range = query::EvaluationRange {

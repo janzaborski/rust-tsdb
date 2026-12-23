@@ -8,15 +8,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::QueryContext;
 use crate::server::QueryConfig;
-use std::num::NonZeroUsize;
 
 /// Runtime running queries
 pub struct QueryRuntime {
     runtime: Option<Runtime>,
     query_slots: QuerySlots,
     cancel_all: CancellationToken,
-    query_timeout: Option<Duration>,
-    max_query_samples: NonZeroUsize,
+    query_config: QueryConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -79,8 +77,7 @@ impl QueryRuntime {
             runtime: Some(runtime),
             query_slots: QuerySlots::new(query_config),
             cancel_all: CancellationToken::new(),
-            query_timeout: limit(query_config.query_timeout),
-            max_query_samples: query_config.max_query_samples,
+            query_config: query_config.clone(),
         })
     }
 
@@ -103,8 +100,7 @@ pub struct QueryExecutor {
     query_runtime_handle: Handle,
     query_slots: QuerySlots,
     cancel_all: CancellationToken,
-    query_timeout: Option<Duration>,
-    max_query_samples: NonZeroUsize,
+    query_config: QueryConfig,
 }
 
 #[derive(Error, Debug)]
@@ -135,8 +131,7 @@ impl QueryExecutor {
             query_runtime_handle: runtime.handle().clone(),
             query_slots: query_runtime.query_slots.clone(),
             cancel_all: query_runtime.cancel_all.clone(),
-            query_timeout: query_runtime.query_timeout,
-            max_query_samples: query_runtime.max_query_samples,
+            query_config: query_runtime.query_config.clone(),
         }
     }
 
@@ -152,7 +147,8 @@ impl QueryExecutor {
         let query_slot = self.query_slots.acquire().await?;
         let cancellation = self.cancel_all.child_token();
         let _cancel_on_drop = cancellation.clone().drop_guard();
-        let query_context = QueryContext::new(cancellation, self.max_query_samples.get());
+        let query_context =
+            QueryContext::new(cancellation, self.query_config.max_query_samples.get());
 
         let join_handle = self.query_runtime_handle.spawn(async move {
             let _query_slot = query_slot;
@@ -161,7 +157,7 @@ impl QueryExecutor {
 
         let query_timeout = requested_timeout
             .into_iter()
-            .chain(self.query_timeout)
+            .chain(limit(self.query_config.query_timeout))
             .min();
         let joined = match query_timeout {
             Some(query_timeout) => tokio::time::timeout(query_timeout, join_handle)
@@ -181,5 +177,9 @@ impl QueryExecutor {
     pub(crate) fn shut_down(&self) {
         self.query_slots.running.close();
         self.cancel_all.cancel();
+    }
+
+    pub(crate) fn query_config(&self) -> &QueryConfig {
+        &self.query_config
     }
 }

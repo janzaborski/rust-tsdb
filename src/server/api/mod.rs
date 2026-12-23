@@ -20,7 +20,7 @@ use crate::server::engine_metrics::render_engine_metrics;
 use crate::server::query_executor::QueryExecutor;
 pub use config::{
     ApiConfig, ApiConfigBuilder, DEFAULT_MAX_DECOMPRESSED_BODY_BYTES,
-    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,
+    DEFAULT_MAX_REQUEST_BODY_BYTES,
 };
 
 #[derive(Clone)]

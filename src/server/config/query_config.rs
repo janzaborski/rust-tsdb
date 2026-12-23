@@ -6,6 +6,7 @@ pub const DEFAULT_MAX_QUEUED_QUERIES: usize = 64;
 pub const DEFAULT_QUERY_QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::ZERO;
 pub const DEFAULT_MAX_QUERY_SAMPLES: NonZeroUsize = NonZeroUsize::new(50_000_000).unwrap();
+pub const DEFAULT_QUERY_LOOKBACK_MS: u64 = 300_000;
 
 #[derive(Clone, Debug)]
 pub struct QueryConfig {
@@ -14,6 +15,7 @@ pub struct QueryConfig {
     pub(crate) query_queue_timeout: Duration,
     pub(crate) query_timeout: Duration,
     pub(crate) max_query_samples: NonZeroUsize,
+    pub(crate) query_lookback_ms: u64,
 }
 
 #[must_use]
@@ -35,6 +37,7 @@ impl QueryConfig {
                 query_queue_timeout: DEFAULT_QUERY_QUEUE_TIMEOUT,
                 query_timeout: DEFAULT_QUERY_TIMEOUT,
                 max_query_samples: DEFAULT_MAX_QUERY_SAMPLES,
+                query_lookback_ms: DEFAULT_QUERY_LOOKBACK_MS,
             },
         }
     }
@@ -73,6 +76,11 @@ impl QueryConfigBuilder {
 
     pub fn max_query_samples(mut self, max_query_samples: NonZeroUsize) -> Self {
         self.query_config.max_query_samples = max_query_samples;
+        self
+    }
+
+    pub fn query_lookback_ms(mut self, query_lookback_ms: u64) -> Self {
+        self.query_config.query_lookback_ms = query_lookback_ms;
         self
     }
 
