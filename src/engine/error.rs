@@ -1,7 +1,7 @@
 use thiserror::Error;
 
-use crate::engine::DbState;
 use crate::engine::disk::wal::WalError;
+use crate::engine::{Cancelled, DbState, TooManySamples};
 
 /// Errors from opening, flushing and shutting down the database.
 #[derive(Error, Debug)]
@@ -46,6 +46,12 @@ pub enum QueryError {
 
     #[error(transparent)]
     Storage(#[from] StorageError),
+
+    #[error(transparent)]
+    Cancelled(#[from] Cancelled),
+
+    #[error(transparent)]
+    TooManySamples(#[from] TooManySamples),
 }
 
 #[derive(Error, Debug)]

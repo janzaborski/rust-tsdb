@@ -29,7 +29,8 @@ The most commonly changed flags:
 | `--engine-metrics-interval` | `10s` | Interval between stored engine snapshots; `0` disables them |
 | `--query-threads` | half the CPUs, at least 1 | Worker threads that run queries, separate from those serving HTTP |
 | --max-queued-queries | 64 | Queries that may wait for a query thread; more get 503 |
-| --query-timeout | 2m | Longest a query may take, waiting included; slower ones get 503 with errorType: "timeout" |
+| `--query-timeout` | `0s` | Longest a query may run once it has a thread; slower ones get `503` with `errorType: "timeout"`. `0` sets no limit |
+| `--max-query-samples` | `50000000` | Samples one query may load, 16 bytes each; a larger query gets `422` |
 | `--max-request-body-bytes` | `16777216` (16 MiB) | Largest request body on any endpoint, as received |
 | `--max-decompressed-body-bytes` | `33554432` (32 MiB) | Largest remote-write body after snappy decompression |
 

@@ -18,8 +18,9 @@ pub(super) fn write_error_status(write_error: &WriteError) -> StatusCode {
 pub(super) fn query_error_status(query_error: &QueryError) -> StatusCode {
     match query_error {
         QueryError::InvalidTimeRange { .. } => StatusCode::BAD_REQUEST,
-        QueryError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         QueryError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        QueryError::Unavailable(_) | QueryError::Cancelled(_) => StatusCode::SERVICE_UNAVAILABLE,
+        QueryError::TooManySamples(_) => StatusCode::UNPROCESSABLE_ENTITY,
     }
 }
 

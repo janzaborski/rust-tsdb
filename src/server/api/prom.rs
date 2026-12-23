@@ -2,8 +2,8 @@ use super::ApiConfig;
 use super::status::{query_error_status, query_executor_error_status};
 use crate::server::query_executor::{QueryExecutor, QueryExecutorError};
 use crate::{
-    Db, QueryError,
-    query::{self, Cancelled, EvaluateError, check_cancelled},
+    engine::{Cancelled, Db, QueryContext, QueryError},
+    query::{self, EvaluateError},
 };
 use axum::{
     Json,
@@ -23,7 +23,6 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio_util::sync::CancellationToken;
 
 pub async fn instant_get(
     State(db): State<Arc<Db>>,
@@ -145,7 +144,7 @@ async fn discover(
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     let result = query_executor
-        .run(move |cancellation| {
+        .run(None, move |query_context| {
             let mut values = if selectors.is_empty() {
                 let mut values = db.catalog(name.as_deref());
                 values.sort_unstable();
@@ -168,7 +167,7 @@ async fn discover(
             if limit > 0 {
                 values.truncate(limit);
             }
-            success_body(&values, &cancellation)
+            success_body(&values, &query_context)
         })
         .await;
     match result {
@@ -178,7 +177,7 @@ async fn discover(
     }
 }
 
-fn error(status: StatusCode, message: String) -> Response {
+pub(super) fn error(status: StatusCode, message: String) -> Response {
     let error_type = match status {
         StatusCode::BAD_REQUEST => "bad_data",
         StatusCode::UNPROCESSABLE_ENTITY => "execution",
@@ -200,9 +199,9 @@ fn error_with_type(status: StatusCode, error_type: &str, message: String) -> Res
         .into_response()
 }
 
-fn success_body(
+pub(super) fn success_body(
     data: &impl Serialize,
-    cancellation: &CancellationToken,
+    query_context: &QueryContext,
 ) -> Result<Bytes, Cancelled> {
     #[derive(Serialize)]
     struct Success<'a, T> {
@@ -212,7 +211,7 @@ fn success_body(
     let mut writer = CancellableWriter {
         bytes: Vec::new(),
         written_since_check: 0,
-        cancellation,
+        query_context,
     };
     match serde_json::to_writer(
         &mut writer,
@@ -230,7 +229,7 @@ fn success_body(
 struct CancellableWriter<'a> {
     bytes: Vec<u8>,
     written_since_check: usize,
-    cancellation: &'a CancellationToken,
+    query_context: &'a QueryContext,
 }
 
 impl CancellableWriter<'_> {
@@ -242,7 +241,9 @@ impl io::Write for CancellableWriter<'_> {
         self.written_since_check += bytes.len();
         if self.written_since_check >= Self::CHECK_EVERY_BYTES {
             self.written_since_check = 0;
-            check_cancelled(self.cancellation).map_err(io::Error::other)?;
+            self.query_context
+                .check_cancelled()
+                .map_err(io::Error::other)?;
         }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -253,7 +254,7 @@ impl io::Write for CancellableWriter<'_> {
     }
 }
 
-fn json_response(body: Bytes) -> Response {
+pub(super) fn json_response(body: Bytes) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
@@ -262,10 +263,13 @@ fn cancelled_error() -> Response {
 }
 
 fn query_error(query_error: &QueryError) -> Response {
-    error(query_error_status(query_error), query_error.to_string())
+    match query_error {
+        QueryError::Cancelled(Cancelled) => cancelled_error(),
+        _ => error(query_error_status(query_error), query_error.to_string()),
+    }
 }
 
-fn query_executor_error(query_executor_error: &QueryExecutorError) -> Response {
+pub(super) fn query_executor_error(query_executor_error: &QueryExecutorError) -> Response {
     match query_executor_error {
         QueryExecutorError::QueueTimedOut | QueryExecutorError::TimedOut => {
             timeout_error(query_executor_error.to_string())
@@ -279,14 +283,13 @@ fn query_executor_error(query_executor_error: &QueryExecutorError) -> Response {
     }
 }
 
-fn evaluate_error(evaluate_error: &EvaluateError) -> Response {
+pub(super) fn evaluate_error(evaluate_error: &EvaluateError) -> Response {
     match evaluate_error {
         EvaluateError::Invalid(message) => error(StatusCode::BAD_REQUEST, message.clone()),
         EvaluateError::TooMuchData(message) => {
             error(StatusCode::UNPROCESSABLE_ENTITY, message.clone())
         }
         EvaluateError::Query(query_error_value) => query_error(query_error_value),
-        EvaluateError::Cancelled(Cancelled) => cancelled_error(),
     }
 }
 async fn run(
@@ -322,17 +325,25 @@ async fn run(
                 query::step(get("step")?)?,
             )
         };
+
         if start > end {
             return Err("start must not exceed end".into());
         }
-        Ok((expr, start, end, step))
+
+        let timeout = match p.get("timeout") {
+            Some(timeout) => query::timeout(timeout)?,
+            None => None,
+        };
+
+        Ok((expr, start, end, step, timeout))
     };
-    let (expr, start, end, step) = match params() {
+
+    let (expr, start, end, step, timeout) = match params() {
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     match query_executor
-        .run(move |cancellation| {
+        .run(timeout, move |cancellation| {
             let evaluation_range = query::EvaluationRange {
                 start,
                 end,

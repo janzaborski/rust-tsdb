@@ -8,12 +8,14 @@ use axum::{
     response::Response,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use super::status::query_error_status;
+use super::prom::{error, evaluate_error, json_response, query_executor_error, success_body};
 use super::write::write;
-use crate::engine::{Db, SeriesResult, WriteBatch};
+use crate::engine::{Cancelled, Db, QueryContext, SeriesResult, WriteBatch};
 use crate::model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange};
+use crate::query::object;
+use crate::server::query_executor::QueryExecutor;
 
 #[derive(Deserialize)]
 pub(super) struct WriteSeries {
@@ -51,60 +53,68 @@ pub(super) async fn write_json(
 
 pub(super) async fn read(
     State(db): State<Arc<Db>>,
+    State(query_executor): State<QueryExecutor>,
     Query(params): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, (StatusCode, String)> {
-    let mut start = 0u64;
-    let mut end = u64::MAX;
-    let mut matchers = Vec::new();
-    for (k, v) in params {
-        match k.as_str() {
-            "start" => {
-                start = v.parse().map_err(|_| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "start must be an unsigned integer in milliseconds".to_owned(),
-                    )
-                })?;
-            }
-            "end" => {
-                end = v.parse().map_err(|_| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "end must be an unsigned integer in milliseconds".to_owned(),
-                    )
-                })?;
-            }
-            "name" => matchers.push(Matcher::new("__name__", v, MatcherOperator::Equal)),
-            _ => matchers.push(Matcher::new(k, v, MatcherOperator::Equal)),
-        }
+) -> Response {
+    let (matchers, time_range) = match read_params(params) {
+        Ok(params) => params,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
+    let result = query_executor
+        .run(None, move |query_context| {
+            let results = db.query(&matchers, time_range, &query_context)?;
+            let data = to_matrix(results, &query_context)?;
+            Ok(success_body(&data, &query_context)?)
+        })
+        .await;
+    match result {
+        Ok(Ok(body)) => json_response(body),
+        Ok(Err(evaluate_error_value)) => evaluate_error(&evaluate_error_value),
+        Err(query_executor_error_value) => query_executor_error(&query_executor_error_value),
     }
-
-    let results = db
-        .query(&matchers, TimeRange::new(start, end))
-        .map_err(|e| (query_error_status(&e), e.to_string()))?;
-    Ok(Json(to_matrix(results)))
 }
 
-fn to_matrix(results: Vec<SeriesResult>) -> Value {
-    let result: Vec<Value> = results
-        .into_iter()
-        .map(|s| {
-            let metric: serde_json::Map<String, Value> = (&s.labels)
-                .into_iter()
-                .map(|(n, v)| (n.to_owned(), Value::String(v.to_owned())))
-                .collect();
-            let values: Vec<Value> = s
-                .samples
-                .iter()
-                // Prometheus matrix: [ <seconds as float>, "<value as string>" ]
-                .map(|smp| json!([smp.timestamp as f64 / 1000.0, smp.value.to_string()]))
-                .collect();
-            json!({ "metric": metric, "values": values })
-        })
-        .collect();
+fn to_matrix(results: Vec<SeriesResult>, query_context: &QueryContext) -> Result<Value, Cancelled> {
+    let mut result = Vec::with_capacity(results.len());
+    for series in results {
+        query_context.check_cancelled()?;
+        let metric: Map<String, Value> = (&series.labels)
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.into()))
+            .collect();
+        let values: Vec<Value> = series
+            .samples
+            .iter()
+            .map(|sample| json!([sample.timestamp as f64 / 1000.0, sample.value.to_string()]))
+            .collect();
+        result.push(object([
+            ("metric", metric.into()),
+            ("values", values.into()),
+        ]));
+    }
+    Ok(object([
+        ("resultType", "matrix".into()),
+        ("result", result.into()),
+    ]))
+}
 
-    json!({
-        "status": "success",
-        "data": { "resultType": "matrix", "result": result }
-    })
+fn read_params(params: HashMap<String, String>) -> Result<(Vec<Matcher>, TimeRange), String> {
+    let mut start = 0;
+    let mut end = u64::MAX;
+    let mut matchers = Vec::new();
+    for (name, value) in params {
+        match name.as_str() {
+            "start" => start = milliseconds(&name, &value)?,
+            "end" => end = milliseconds(&name, &value)?,
+            "name" => matchers.push(Matcher::new("__name__", value, MatcherOperator::Equal)),
+            _ => matchers.push(Matcher::new(name, value, MatcherOperator::Equal)),
+        }
+    }
+    Ok((matchers, TimeRange::new(start, end)))
+}
+
+fn milliseconds(name: &str, value: &str) -> Result<u64, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{name} must be an unsigned integer in milliseconds"))
 }

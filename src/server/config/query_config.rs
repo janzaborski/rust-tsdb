@@ -4,7 +4,8 @@ use std::time::Duration;
 
 pub const DEFAULT_MAX_QUEUED_QUERIES: usize = 64;
 pub const DEFAULT_QUERY_QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
-pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::ZERO;
+pub const DEFAULT_MAX_QUERY_SAMPLES: NonZeroUsize = NonZeroUsize::new(50_000_000).unwrap();
 
 #[derive(Clone, Debug)]
 pub struct QueryConfig {
@@ -12,6 +13,7 @@ pub struct QueryConfig {
     pub(crate) max_queued_queries: usize,
     pub(crate) query_queue_timeout: Duration,
     pub(crate) query_timeout: Duration,
+    pub(crate) max_query_samples: NonZeroUsize,
 }
 
 #[must_use]
@@ -32,6 +34,7 @@ impl QueryConfig {
                 max_queued_queries: DEFAULT_MAX_QUEUED_QUERIES,
                 query_queue_timeout: DEFAULT_QUERY_QUEUE_TIMEOUT,
                 query_timeout: DEFAULT_QUERY_TIMEOUT,
+                max_query_samples: DEFAULT_MAX_QUERY_SAMPLES,
             },
         }
     }
@@ -65,6 +68,11 @@ impl QueryConfigBuilder {
 
     pub fn query_timeout(mut self, query_timeout: Duration) -> Self {
         self.query_config.query_timeout = query_timeout;
+        self
+    }
+
+    pub fn max_query_samples(mut self, max_query_samples: NonZeroUsize) -> Self {
+        self.query_config.max_query_samples = max_query_samples;
         self
     }
 

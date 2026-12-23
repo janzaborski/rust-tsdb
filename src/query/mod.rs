@@ -1,9 +1,9 @@
 use crate::{
-    Db, QueryError,
+    engine::{Cancelled, Db, QueryContext, QueryError, query_context},
     model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange},
 };
 use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum Expr {
@@ -345,6 +345,14 @@ pub fn step(s: &str) -> Result<u64, String> {
     Ok(n)
 }
 
+pub fn timeout(s: &str) -> Result<Option<Duration>, String> {
+    let ms = match s.parse::<f64>() {
+        Ok(seconds) => milliseconds(seconds)?,
+        Err(_) => window_duration(s).map_err(|_| "invalid timeout")?,
+    };
+    Ok((ms > 0).then(|| Duration::from_millis(ms)))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EvaluateError {
     #[error("{0}")]
@@ -355,21 +363,11 @@ pub enum EvaluateError {
 
     #[error(transparent)]
     Query(#[from] QueryError),
-
-    /// The query ran past its deadline and stopped.
-    #[error(transparent)]
-    Cancelled(#[from] Cancelled),
 }
 
-#[derive(Clone, Copy, Debug, thiserror::Error)]
-#[error("query cancelled")]
-pub struct Cancelled;
-
-pub(crate) fn check_cancelled(cancellation: &CancellationToken) -> Result<(), Cancelled> {
-    if cancellation.is_cancelled() {
-        Err(Cancelled)
-    } else {
-        Ok(())
+impl From<Cancelled> for EvaluateError {
+    fn from(cancelled: Cancelled) -> Self {
+        Self::Query(cancelled.into())
     }
 }
 
@@ -386,7 +384,7 @@ pub(crate) fn evaluate(
     expr: Expr,
     evaluation_range: EvaluationRange,
     lookback_ms: u64,
-    cancellation: &CancellationToken,
+    query_context: &QueryContext,
 ) -> Result<Value, EvaluateError> {
     let EvaluationRange {
         start,
@@ -431,10 +429,11 @@ pub(crate) fn evaluate(
             let series = db.query(
                 &selector.index_matchers(),
                 TimeRange::new(start.saturating_sub(lookback), end),
+                query_context,
             )?;
             let mut points = 0;
             for s in series {
-                check_cancelled(cancellation)?;
+                query_context.check_cancelled()?;
 
                 if !selector.matches(&s.labels) {
                     continue;
@@ -505,7 +504,7 @@ pub(crate) fn evaluate(
     ]))
 }
 
-fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+pub(crate) fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(
         fields
             .into_iter()
@@ -540,7 +539,7 @@ mod tests {
                 instant,
             },
             crate::DEFAULT_QUERY_LOOKBACK_MS,
-            &CancellationToken::new(),
+            &QueryContext::unlimited(),
         )
     }
 

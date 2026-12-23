@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::metrics::{EngineMetrics, Metric};
-use crate::engine::{Index, Series, StorageError};
+use crate::engine::{Index, QueryContext, QueryError, Series, StorageError};
 use crate::model::{LabelSet, Sample, SeriesId, TimeRange};
 
 const MAGIC: &[u8; 8] = b"MiNItsDB";
@@ -165,7 +165,8 @@ impl SegmentStore {
         ids: &[SeriesId],
         labels: &HashMap<LabelSet, SeriesId>,
         range: TimeRange,
-    ) -> Result<HashMap<SeriesId, Vec<Sample>>, StorageError> {
+        query_context: &QueryContext,
+    ) -> Result<HashMap<SeriesId, Vec<Sample>>, QueryError> {
         let requested: HashSet<_> = ids.iter().copied().collect();
         let mut result: HashMap<SeriesId, Vec<Sample>> = HashMap::new();
         for meta in &self.segments {
@@ -174,6 +175,8 @@ impl SegmentStore {
             }) {
                 continue;
             }
+
+            query_context.check_cancelled()?;
             let (segment, bytes) = read_segment(&meta.path)?;
             self.metrics.add(Metric::SegmentReads, 1);
             self.metrics.add(Metric::SegmentReadBytes, bytes);
@@ -181,14 +184,14 @@ impl SegmentStore {
                 if let Some(id) = labels.get(&series.labels)
                     && requested.contains(id)
                 {
+                    let from = series.samples.partition_point(|(t, _)| *t < range.start);
+                    let to = series.samples.partition_point(|(t, _)| *t <= range.end);
+                    let samples = &series.samples[from..to];
+                    query_context.add_loaded_samples(samples.len())?;
                     result.entry(*id).or_default().extend(
-                        series
-                            .samples
-                            .into_iter()
-                            .filter(|(timestamp, _)| {
-                                *timestamp >= range.start && *timestamp <= range.end
-                            })
-                            .map(|(timestamp, bits)| Sample::new(timestamp, f64::from_bits(bits))),
+                        samples
+                            .iter()
+                            .map(|&(timestamp, bits)| Sample::new(timestamp, f64::from_bits(bits))),
                     );
                 }
             }

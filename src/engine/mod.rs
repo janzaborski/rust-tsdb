@@ -6,6 +6,7 @@ pub mod disk;
 mod error;
 pub mod memory;
 pub(crate) mod metrics;
+pub(crate) mod query_context;
 mod segment_flusher;
 mod state;
 
@@ -18,4 +19,5 @@ pub use db::{Db, SeriesResult, WriteBatch};
 pub use error::{DbError, QueryError, StorageError, WriteError};
 pub use memory::index::{Index, SharedIndex};
 pub use memory::series::Series;
+pub use query_context::{Cancelled, QueryContext, TooManySamples};
 pub use state::DbState;

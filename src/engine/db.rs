@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use crate::engine::disk::segment::SegmentStore;
@@ -10,7 +10,8 @@ use crate::engine::metrics::{EngineMetrics, Metric};
 use crate::engine::segment_flusher::SegmentFlusher;
 use crate::engine::state::DbStateCell;
 use crate::engine::{
-    DbConfig, DbError, DbState, Index, QueryError, Series, SharedIndex, StorageError, WriteError,
+    DbConfig, DbError, DbState, Index, QueryContext, QueryError, Series, SharedIndex, StorageError,
+    WriteError, query_context,
 };
 use crate::model::{LabelSet, Matcher, Sample, SeriesId, TimeRange};
 
@@ -37,7 +38,7 @@ pub struct SeriesResult {
 pub(crate) struct DbShared {
     index: SharedIndex,
     generation: RwLock<u64>,
-    disk: Mutex<SegmentStore>,
+    disk: RwLock<SegmentStore>,
     wal: Wal,
     wal_writer: WalWriter,
     buffered_samples: AtomicUsize,
@@ -95,7 +96,7 @@ impl Db {
             metrics,
             buffer_flush_threshold_samples: buffer_flush_threshold_samples.get(),
             db_state: DbStateCell::new(DbState::Running),
-            disk: Mutex::new(disk),
+            disk: RwLock::new(disk),
             wal,
             wal_writer,
             durability,
@@ -134,8 +135,9 @@ impl Db {
         &self,
         matchers: &[Matcher],
         range: TimeRange,
+        query_context: &QueryContext,
     ) -> Result<Vec<SeriesResult>, QueryError> {
-        self.shared.query(matchers, range)
+        self.shared.query(matchers, range, query_context)
     }
 
     pub fn flush(&self) -> Result<(), DbError> {
@@ -244,7 +246,7 @@ impl DbShared {
                     out_of_order += 1;
                 }
             }
-            // Publish occupancy before a concurrent flush can take these samples.
+
             self.active_samples.fetch_add(added, Ordering::Relaxed);
             self.buffered_samples.fetch_add(added, Ordering::Relaxed);
             accepted += added;
@@ -273,7 +275,7 @@ impl DbShared {
 
     /// Stops accepting writes and queries, then flushes everything buffered.
     fn shutdown(&self) -> Result<(), DbError> {
-        let mut disk = self.disk.lock().unwrap();
+        let mut disk = self.disk.write().unwrap();
         let state = self.db_state();
         if !state.is_running() {
             return Err(DbError::Unavailable(state));
@@ -287,7 +289,7 @@ impl DbShared {
     }
 
     fn flush_if_at_least(&self, min: usize) -> Result<(), DbError> {
-        let mut disk = self.disk.lock().unwrap();
+        let mut disk = self.disk.write().unwrap();
         let state = self.db_state();
         if !state.is_running() {
             return Err(DbError::Unavailable(state));
@@ -385,9 +387,10 @@ impl DbShared {
         &self,
         matchers: &[Matcher],
         range: TimeRange,
+        query_context: &QueryContext,
     ) -> Result<Vec<SeriesResult>, QueryError> {
         let started = Instant::now();
-        let result = self.query_range(matchers, range);
+        let result = self.query_range(matchers, range, query_context);
         self.metrics.time(Metric::QueryTime, started.elapsed());
         self.metrics.add(Metric::Queries, 1);
         match &result {
@@ -407,6 +410,7 @@ impl DbShared {
         &self,
         matchers: &[Matcher],
         range: TimeRange,
+        query_context: &QueryContext,
     ) -> Result<Vec<SeriesResult>, QueryError> {
         if range.start > range.end {
             return Err(QueryError::InvalidTimeRange {
@@ -425,12 +429,19 @@ impl DbShared {
             .map(|s| (LabelSet::clone(&s.labels), s.id))
             .collect();
 
-        let disk = self.disk.lock().unwrap();
-        let mut disk_samples = disk.read(&ids, &labels, range)?;
+        let disk = self.disk.read().unwrap();
+        let mut disk_samples = disk.read(&ids, &labels, range, query_context)?;
         let mut out = Vec::with_capacity(series.len());
         for series in series {
             let mut samples = disk_samples.remove(&series.id).unwrap_or_default();
-            samples.extend_from_slice(series.lock().range(range));
+
+            {
+                let state = series.lock();
+                let buffered = state.range(range);
+                query_context.add_loaded_samples(buffered.len())?;
+                samples.extend_from_slice(buffered);
+            }
+
             out.push(SeriesResult {
                 labels: LabelSet::clone(&series.labels),
                 samples,

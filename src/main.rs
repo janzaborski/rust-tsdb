@@ -11,7 +11,7 @@ use tsdb::engine::disk::wal::{
 use tsdb::{
     ApiConfig, DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES, DEFAULT_DURABILITY,
     DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
-    DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_QUEUED_QUERIES,
+    DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_QUERY_SAMPLES, DEFAULT_MAX_QUEUED_QUERIES,
     DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS, DEFAULT_QUERY_QUEUE_TIMEOUT,
     DEFAULT_QUERY_TIMEOUT, DEFAULT_SEGMENT_FLUSH_INTERVAL, DbConfig, QueryConfig, ServerConfig,
     ServerRuntime,
@@ -75,14 +75,15 @@ struct Args {
     #[arg(long, default_value_t = humantime::Duration::from(DEFAULT_QUERY_QUEUE_TIMEOUT))]
     query_queue_timeout: humantime::Duration,
 
-    /// Longest a query may run once it has a thread, e.g. 2m.
-    /// Longer ones get 503 with errorType "timeout".
-    #[arg(
-        long,
-        value_parser = parse_nonzero_duration,
-        default_value_t = humantime::Duration::from(DEFAULT_QUERY_TIMEOUT)
-    )]
+    /// Longest a query may run once it has a thread, e.g. 2m. Longer ones get 503
+    /// with errorType "timeout". Use 0 for no limit: a query always stops when its
+    /// client disconnects, and a request can set its own limit with `timeout`.
+    #[arg(long, default_value_t = humantime::Duration::from(DEFAULT_QUERY_TIMEOUT))]
     query_timeout: humantime::Duration,
+
+    /// Samples one query may load, 16 bytes each. A larger query gets 422.
+    #[arg(long, default_value_t = DEFAULT_MAX_QUERY_SAMPLES)]
+    max_query_samples: NonZeroUsize,
 
     /// Largest request body accepted on any endpoint, as received
     /// (still compressed for remote write). Larger requests get 413.
@@ -209,7 +210,9 @@ impl Args {
         let mut query_config_builder = QueryConfig::builder()
             .max_queued_queries(self.max_queued_queries)
             .query_queue_timeout(self.query_queue_timeout.into())
-            .query_timeout(self.query_timeout.into());
+            .query_timeout(self.query_timeout.into())
+            .query_timeout(self.query_timeout.into())
+            .max_query_samples(self.max_query_samples);
         if let Some(query_threads) = self.query_threads {
             query_config_builder = query_config_builder.query_threads(query_threads);
         }
