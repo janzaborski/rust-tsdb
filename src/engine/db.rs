@@ -572,7 +572,7 @@ mod tests {
     }
 
     fn labels(host: &str) -> LabelSet {
-        LabelSet::from_pairs([("host", host)])
+        LabelSet::from_pairs([("host", host)]).unwrap()
     }
 
     struct TestDir(PathBuf);

@@ -171,7 +171,7 @@ async fn read_preserves_default_and_inclusive_time_bounds() {
     let (db, _dir) = temp_db();
     db.write(WriteBatch {
         series: vec![(
-            LabelSet::from_pairs([("__name__", "cpu")]),
+            LabelSet::from_pairs([("__name__", "cpu")]).unwrap(),
             vec![
                 Sample::new(0, 0.0),
                 Sample::new(100, 1.0),

@@ -33,22 +33,21 @@ pub(super) async fn write_json(
     State(db): State<Arc<Db>>,
     Json(body): Json<Vec<WriteSeries>>,
 ) -> Response {
-    let batch = WriteBatch {
-        series: body
+    let mut series = Vec::with_capacity(body.len());
+    for s in body {
+        let labels =
+            match LabelSet::from_pairs(s.labels.iter().map(|(n, v)| (n.as_str(), v.as_str()))) {
+                Ok(labels) => labels,
+                Err(err) => return error(StatusCode::BAD_REQUEST, err.to_string()),
+            };
+        let samples = s
+            .samples
             .into_iter()
-            .map(|s| {
-                let labels =
-                    LabelSet::from_pairs(s.labels.iter().map(|(n, v)| (n.as_str(), v.as_str())));
-                let samples = s
-                    .samples
-                    .into_iter()
-                    .map(|d| Sample::new(d.t, d.v))
-                    .collect();
-                (labels, samples)
-            })
-            .collect(),
-    };
-    write(&db, batch).await
+            .map(|d| Sample::new(d.t, d.v))
+            .collect();
+        series.push((labels, samples));
+    }
+    write(&db, WriteBatch { series }).await
 }
 
 pub(super) async fn read(

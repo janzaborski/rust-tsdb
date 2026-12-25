@@ -71,7 +71,7 @@ impl Sampler {
 
         let mut push = |name: &str, value| {
             batch.series.push((
-                LabelSet::from_pairs([("__name__", name)]),
+                LabelSet::from_pairs([("__name__", name)]).expect("metric name"),
                 vec![Sample::new(timestamp, value)],
             ));
         };

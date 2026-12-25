@@ -166,9 +166,6 @@ async fn discover(
                             query_context.check_cancelled()?;
                         }
 
-                        if !selector.matches(&labels) {
-                            continue;
-                        }
                         match &name {
                             None => values.extend(labels.iter().map(|(key, _)| key.to_owned())),
                             Some(name) => values.extend(labels.get(name).map(str::to_owned)),

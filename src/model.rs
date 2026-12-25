@@ -2,6 +2,18 @@ use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LabelSetError {
+    #[error("empty label name")]
+    EmptyLabelName,
+
+    #[error("labels must have strictly increasing names")]
+    UnsortedOrDuplicateLabels,
+
+    #[error("label set exceeds maximum byte length")]
+    TooLarge,
+}
+
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LabelOffset {
     name_start: u32,
@@ -57,19 +69,39 @@ impl TryFrom<RawLabelSet> for LabelSet {
 }
 
 impl LabelSet {
-    pub fn from_sorted_pairs(pairs: &[(&str, &str)]) -> Self {
-        debug_assert!(
-            pairs.windows(2).all(|w| w[0].0 < w[1].0),
-            "sorted, unique names"
-        );
+    pub fn from_sorted_pairs(pairs: &[(&str, &str)]) -> Result<Self, LabelSetError> {
+        let mut byte_len = 0usize;
+        let mut kept = 0usize;
+        let mut prev_name: Option<&str> = None;
 
-        let len: usize = pairs.iter().map(|(n, v)| n.len() + v.len()).sum();
-        assert!(len <= u32::MAX as usize, "label set too large");
+        for &(name, value) in pairs {
+            if name.is_empty() {
+                return Err(LabelSetError::EmptyLabelName);
+            }
+            if prev_name.is_some_and(|prev| prev >= name) {
+                return Err(LabelSetError::UnsortedOrDuplicateLabels);
+            }
+            prev_name = Some(name);
 
-        let mut data = Vec::with_capacity(len);
-        let mut offsets = Vec::with_capacity(pairs.len());
+            if value.is_empty() {
+                continue;
+            }
 
-        for (name, value) in pairs {
+            byte_len = byte_len
+                .checked_add(name.len())
+                .and_then(|total| total.checked_add(value.len()))
+                .filter(|&total| total <= u32::MAX as usize)
+                .ok_or(LabelSetError::TooLarge)?;
+            kept += 1;
+        }
+
+        let mut data = Vec::with_capacity(byte_len);
+        let mut offsets = Vec::with_capacity(kept);
+
+        for &(name, value) in pairs {
+            if value.is_empty() {
+                continue;
+            }
             let name_start = data.len() as u32;
             data.extend_from_slice(name.as_bytes());
             let value_start = data.len() as u32;
@@ -80,7 +112,10 @@ impl LabelSet {
             });
         }
 
-        Self::from_valid_parts(data.into_boxed_slice(), offsets.into_boxed_slice())
+        Ok(Self::from_valid_parts(
+            data.into_boxed_slice(),
+            offsets.into_boxed_slice(),
+        ))
     }
 
     /// Packed representation for byte-level encoders (WAL).
@@ -146,7 +181,9 @@ impl LabelSet {
         set
     }
 
-    pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+    pub fn from_pairs<'a>(
+        pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, LabelSetError> {
         let mut pairs: Vec<(&str, &str)> = pairs.into_iter().collect();
 
         pairs.reverse();
@@ -157,7 +194,21 @@ impl LabelSet {
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.iter().find(|(n, _)| *n == name).map(|(_, v)| v)
+        let index = self
+            .offsets
+            .binary_search_by_key(&name.as_bytes(), |o| {
+                &self.data[o.name_start as usize..o.value_start as usize]
+            })
+            .ok()?;
+
+        let value_start = self.offsets[index].value_start as usize;
+        let value_end = self
+            .offsets
+            .get(index + 1)
+            .map_or(self.data.len(), |next| next.name_start as usize);
+
+        // SAFETY: LabelSet construction validates UTF-8 and char boundaries for all offsets.
+        Some(unsafe { std::str::from_utf8_unchecked(&self.data[value_start..value_end]) })
     }
 
     #[inline]
@@ -182,7 +233,7 @@ impl LabelSet {
 
 impl Default for LabelSet {
     fn default() -> Self {
-        Self::from_sorted_pairs(&[])
+        Self::from_valid_parts(Box::default(), Box::default())
     }
 }
 
@@ -289,9 +340,9 @@ pub struct SeriesId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeRange {
-    /// in miliseconds since epoch
+    /// in milliseconds since epoch
     pub start: u64,
-    /// in miliseconds since epoch
+    /// in milliseconds since epoch
     pub end: u64,
 }
 
@@ -307,7 +358,6 @@ pub enum MatcherOperator {
     NotEqual,
 }
 
-/// For now same shit as Label, but will become helpful when we implement matchers and operators
 #[derive(Debug, Clone)]
 pub struct Matcher {
     pub name: String,
@@ -335,7 +385,7 @@ mod tests {
     use super::*;
 
     fn label_set(pairs: &[(&str, &str)]) -> LabelSet {
-        LabelSet::from_pairs(pairs.iter().copied())
+        LabelSet::from_pairs(pairs.iter().copied()).unwrap()
     }
 
     #[test]
@@ -402,7 +452,8 @@ mod tests {
     #[test]
     fn from_labels_builds_equivalent_set_to_insert() {
         let via_labels =
-            LabelSet::from_sorted_pairs(&[("__name__", "http_requests"), ("method", "get")]);
+            LabelSet::from_sorted_pairs(&[("__name__", "http_requests"), ("method", "get")])
+                .unwrap();
         let via_insert = label_set(&[("__name__", "http_requests"), ("method", "get")]);
 
         assert_eq!(via_labels, via_insert);
@@ -410,7 +461,7 @@ mod tests {
 
     #[test]
     fn from_labels_later_duplicate_overwrites_earlier() {
-        let set = LabelSet::from_pairs([("host", "a"), ("host", "b")]);
+        let set = LabelSet::from_pairs([("host", "a"), ("host", "b")]).unwrap();
 
         assert_eq!(set.get("host"), Some("b"));
         assert_eq!(set.len(), 1);

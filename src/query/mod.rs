@@ -1,9 +1,12 @@
 use crate::{
     engine::{Cancelled, Db, QueryContext, QueryError},
-    model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange},
+    model::{Matcher, MatcherOperator, Sample, TimeRange},
 };
 use serde_json::{Value, json};
 use std::time::Duration;
+
+#[cfg(test)]
+use crate::model::LabelSet;
 
 #[derive(Debug)]
 pub enum Expr {
@@ -34,17 +37,13 @@ impl Selector {
         self.name
             .iter()
             .map(|name| Matcher::new("__name__", name.clone(), MatcherOperator::Equal))
-            .chain(
-                self.labels
-                    .iter()
-                    .filter(|(_, value)| !value.is_empty())
-                    .map(|(key, value)| {
-                        Matcher::new(key.clone(), value.clone(), MatcherOperator::Equal)
-                    }),
-            )
+            .chain(self.labels.iter().map(|(key, value)| {
+                Matcher::new(key.clone(), value.clone(), MatcherOperator::Equal)
+            }))
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn matches(&self, labels: &LabelSet) -> bool {
         self.name
             .as_deref()
@@ -494,10 +493,6 @@ pub(crate) fn evaluate(
             for s in series {
                 query_context.check_cancelled()?;
 
-                if !selector.matches(&s.labels) {
-                    continue;
-                }
-
                 let (mut first, mut end) = (0, 0);
                 let mut previous = None;
                 let mut values = Vec::new();
@@ -640,7 +635,7 @@ mod tests {
         let db = TestDb::new();
         db.write(WriteBatch {
             series: vec![(
-                LabelSet::from_pairs([("__name__", "cpu")]),
+                LabelSet::from_pairs([("__name__", "cpu")]).unwrap(),
                 vec![Sample::new(1000, 2.0), Sample::new(3000, 4.0)],
             )],
         })
@@ -684,10 +679,10 @@ mod tests {
             panic!("expected window expression");
         };
         assert_eq!(duration, 5_400_500);
-        assert!(selector.matches(&LabelSet::from_pairs([
-            ("__name__", "cpu"),
-            ("host", ")]}["),
-        ])));
+        assert!(
+            selector
+                .matches(&LabelSet::from_pairs([("__name__", "cpu"), ("host", ")]}["),]).unwrap())
+        );
         for input in [
             "avg_over_time(cpu[0s])",
             "avg_over_time(cpu[2m1h])",
@@ -713,7 +708,7 @@ mod tests {
         db.write(WriteBatch {
             series: vec![
                 (
-                    LabelSet::from_pairs([("__name__", "cpu"), ("host", "a")]),
+                    LabelSet::from_pairs([("__name__", "cpu"), ("host", "a")]).unwrap(),
                     vec![
                         Sample::new(0, 100.0),
                         Sample::new(1000, 4.0),
@@ -722,7 +717,7 @@ mod tests {
                     ],
                 ),
                 (
-                    LabelSet::from_pairs([("__name__", "cpu"), ("host", "b")]),
+                    LabelSet::from_pairs([("__name__", "cpu"), ("host", "b")]).unwrap(),
                     vec![Sample::new(2000, 8.0)],
                 ),
             ],

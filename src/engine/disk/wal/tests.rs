@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 
 fn labels(v: &str) -> LabelSet {
-    LabelSet::from_sorted_pairs(&[("s", v)])
+    LabelSet::from_sorted_pairs(&[("s", v)]).unwrap()
 }
 
 fn s(t: u64) -> Sample {
