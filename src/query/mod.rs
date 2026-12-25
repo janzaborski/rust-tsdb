@@ -1,9 +1,12 @@
 use crate::{
     engine::{Cancelled, Db, QueryContext, QueryError},
-    model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange},
+    model::{Matcher, MatcherOperator, Sample, TimeRange},
 };
 use serde_json::{Value, json};
 use std::time::Duration;
+
+#[cfg(test)]
+use crate::model::LabelSet;
 
 #[derive(Debug)]
 pub enum Expr {
@@ -34,17 +37,13 @@ impl Selector {
         self.name
             .iter()
             .map(|name| Matcher::new("__name__", name.clone(), MatcherOperator::Equal))
-            .chain(
-                self.labels
-                    .iter()
-                    .filter(|(_, value)| !value.is_empty())
-                    .map(|(key, value)| {
-                        Matcher::new(key.clone(), value.clone(), MatcherOperator::Equal)
-                    }),
-            )
+            .chain(self.labels.iter().map(|(key, value)| {
+                Matcher::new(key.clone(), value.clone(), MatcherOperator::Equal)
+            }))
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn matches(&self, labels: &LabelSet) -> bool {
         self.name
             .as_deref()
@@ -68,8 +67,10 @@ pub enum WindowFunction {
 fn sum(values: impl Iterator<Item = f64>) -> f64 {
     let mut total: f64 = 0.0;
     let mut correction = 0.0;
+
     for value in values {
         let next = total + value;
+
         if next.is_finite() {
             correction += if total.abs() >= value.abs() {
                 (total - next) + value
@@ -79,8 +80,10 @@ fn sum(values: impl Iterator<Item = f64>) -> f64 {
         } else {
             correction = 0.0;
         }
+
         total = next;
     }
+
     total + correction
 }
 
@@ -88,6 +91,7 @@ impl WindowFunction {
     fn evaluate(self, samples: &[Sample]) -> f64 {
         let values = || samples.iter().map(|sample| sample.value);
         let count = samples.len() as f64;
+
         match self {
             Self::Count => count,
             Self::Min => values().fold(f64::NAN, f64::min),
@@ -109,6 +113,7 @@ impl WindowFunction {
 
 fn identifier(s: &str, metric: bool) -> bool {
     let mut c = s.chars();
+
     c.next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || (metric && c == ':'))
         && c.all(|c| c.is_ascii_alphanumeric() || c == '_' || (metric && c == ':'))
@@ -117,17 +122,20 @@ fn identifier(s: &str, metric: bool) -> bool {
 pub fn parse(input: &str) -> Result<Expr, String> {
     let s = input.trim();
     // Scalar constants and a single addition support datasource connection probes.
+
     if let Ok(v) = s.parse::<f64>()
         && v.is_finite()
     {
         return Ok(Expr::Scalar(v));
     }
+
     if let Some((a, b)) = s.split_once('+')
         && let (Ok(a), Ok(b)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
         && (a + b).is_finite()
     {
         return Ok(Expr::Scalar(a + b));
     }
+
     let name_end = identifier_end(s, true);
     let tail = s[name_end..].trim_start();
     if let Some(argument) = tail.strip_prefix('(') {
@@ -139,29 +147,37 @@ pub fn parse(input: &str) -> Result<Expr, String> {
             "count_over_time" => WindowFunction::Count,
             _ => return Err("at byte 0: unsupported function".into()),
         };
+
         let (selector, rest) = parse_selector(s, argument.trim_start(), false)?;
         let err =
             |rest: &str, message: &str| format!("at byte {}: {message}", s.len() - rest.len());
+
         let window = rest
             .strip_prefix('[')
             .ok_or_else(|| err(rest, "expected window"))?;
+
         let (duration, rest) = window
             .split_once(']')
             .ok_or_else(|| err(window, "expected closing bracket"))?;
+
         let duration = window_duration(duration.trim()).map_err(|message| err(window, message))?;
         let rest = rest.trim_start();
         let rest = rest
             .strip_prefix(')')
             .ok_or_else(|| err(rest, "expected closing parenthesis"))?;
+
         finish_selector(s, rest.trim_start())?;
+
         return Ok(Expr::Window {
             function,
             selector,
             duration,
         });
     }
+
     let (selector, rest) = parse_selector(s, s, false)?;
     finish_selector(s, rest)?;
+
     Ok(Expr::Selector(s[..name_end].into(), selector.labels))
 }
 
@@ -184,10 +200,13 @@ fn finish_selector(input: &str, rest: &str) -> Result<(), String> {
 pub(crate) fn parse_discovery_selector(input: &str) -> Result<Selector, String> {
     let input = input.trim();
     let (selector, rest) = parse_selector(input, input, true)?;
+
     finish_selector(input, rest)?;
+
     if selector.name.is_none() && selector.labels.iter().all(|(_, value)| value.is_empty()) {
         return Err("at byte 0: expected a metric name or a non-empty matching value".into());
     }
+
     Ok(selector)
 }
 
@@ -199,42 +218,54 @@ fn parse_selector<'a>(
     let n = identifier_end(input, true);
     let name = &input[..n];
     let unnamed = allow_unnamed && input.starts_with('{');
+
     if !unnamed && !identifier(name, true) {
         return Err(format!(
             "at byte {}: expected metric name",
             s.len() - input.len()
         ));
     }
+
     let mut rest = input[n..].trim_start();
     let name = (!unnamed).then(|| name.to_owned());
     let mut labels = Vec::new();
+
     if !rest.starts_with('{') {
         return Ok((Selector { name, labels }, rest));
     }
+
     rest = rest[1..].trim_start();
+
     while !rest.starts_with('}') {
         let pos = s.len() - rest.len();
         let end = rest
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(rest.len());
+
         let key = &rest[..end];
+
         if !identifier(key, false) {
             return Err(format!("at byte {pos}: expected label name"));
         }
+
         if labels.iter().any(|(k, _)| k == key) {
             return Err(format!("at byte {pos}: duplicate label"));
         }
+
         rest = rest[end..].trim_start();
         rest = rest
             .strip_prefix('=')
             .ok_or_else(|| format!("at byte {pos}: only = is supported"))?
             .trim_start();
+
         if !rest.starts_with('"') {
             return Err(format!("at byte {pos}: expected quoted value"));
         }
+
         let mut chars = rest.char_indices().skip(1);
         let mut value = String::new();
         let mut consumed = None;
+
         while let Some((i, c)) = chars.next() {
             match c {
                 '"' => {
@@ -253,9 +284,12 @@ fn parse_selector<'a>(
                 c => value.push(c),
             }
         }
+
         rest =
             rest[consumed.ok_or_else(|| format!("at byte {pos}: unclosed string"))?..].trim_start();
+
         labels.push((key.to_owned(), value));
+
         if let Some(r) = rest.strip_prefix(',') {
             rest = r.trim_start();
         } else if !rest.starts_with('}') {
@@ -265,6 +299,7 @@ fn parse_selector<'a>(
             ));
         }
     }
+
     Ok((Selector { name, labels }, rest[1..].trim_start()))
 }
 
@@ -278,33 +313,43 @@ fn window_duration(mut input: &str) -> Result<u64, &'static str> {
         ("w", 604_800_000),
         ("y", 31_536_000_000),
     ];
+
     let mut duration = 0_u64;
     let mut previous = u64::MAX;
+
     while !input.is_empty() {
         let n = input
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(input.len());
+
         let (number, unit) = input.split_at(n);
+
         let number = number
             .parse::<u64>()
             .map_err(|_| "invalid window duration")?;
+
         let (rest, scale) = UNITS
             .iter()
             .find_map(|(suffix, scale)| unit.strip_prefix(suffix).map(|rest| (rest, *scale)))
             .ok_or("expected window duration unit")?;
+
         if scale >= previous {
             return Err("window units must be unique and descending");
         }
+
         duration = number
             .checked_mul(scale)
             .and_then(|amount| duration.checked_add(amount))
             .ok_or("window duration out of range")?;
+
         input = rest;
         previous = scale;
     }
+
     if duration == 0 {
         return Err("window duration must be positive");
     }
+
     Ok(duration)
 }
 
@@ -312,18 +357,23 @@ pub fn timestamp(s: &str) -> Result<u64, String> {
     if let Ok(t) = s.parse::<f64>() {
         return milliseconds(t);
     }
+
     let t = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
         .map_err(|_| "expected Unix seconds or RFC3339")?;
+
     if t.unix_timestamp_nanos() < 0 {
         return Err("timestamp out of range".into());
     }
+
     u64::try_from(t.unix_timestamp_nanos() / 1_000_000).map_err(|_| "timestamp out of range".into())
 }
 fn milliseconds(t: f64) -> Result<u64, String> {
     let ms = t * 1000.0;
+
     if !ms.is_finite() || ms < 0.0 || ms >= u64::MAX as f64 {
         return Err("time out of range".into());
     }
+
     Ok(ms as u64)
 }
 pub fn step(s: &str) -> Result<u64, String> {
@@ -338,10 +388,13 @@ pub fn step(s: &str) -> Result<u64, String> {
     } else {
         (s, 1.0)
     };
+
     let n = milliseconds(s.parse::<f64>().map_err(|_| "invalid step")? * scale)?;
+
     if n == 0 {
         return Err("step must be at least 1 ms".into());
     }
+
     Ok(n)
 }
 
@@ -350,6 +403,7 @@ pub fn timeout(s: &str) -> Result<Option<Duration>, String> {
         Ok(seconds) => milliseconds(seconds)?,
         Err(_) => window_duration(s).map_err(|_| "invalid timeout")?,
     };
+
     Ok((ms > 0).then(|| Duration::from_millis(ms)))
 }
 
@@ -396,21 +450,25 @@ pub(crate) fn evaluate(
     if start > end || step == 0 {
         return Err(EvaluateError::Invalid("invalid time range or step".into()));
     }
+
     let count = ((end - start) / step)
         .checked_add(1)
         .ok_or_else(|| EvaluateError::Invalid("evaluation count overflow".into()))?;
+
     if count > 11_000 {
         return Err(EvaluateError::TooMuchData(
             "query exceeds 11000 evaluation times".into(),
         ));
     }
+
     let times = || (0..count).map(|k| start + k * step);
     let mut result = Vec::new();
+
     match expr {
         Expr::Scalar(v) => {
             if instant {
                 return Ok(
-                    json!({"resultType":"scalar","result":[start as f64/1000.0,v.to_string()]}),
+                    json!({"resultType":"scalar","result":[start as f64/1000.0,format_prom_float(v)]}),
                 );
             }
             result.push(json!({"metric":{},"values":times().map(|t| json!([t as f64/1000.0,v.to_string()])).collect::<Vec<_>>()}));
@@ -435,53 +493,59 @@ pub(crate) fn evaluate(
             for s in series {
                 query_context.check_cancelled()?;
 
-                if !selector.matches(&s.labels) {
-                    continue;
-                }
                 let (mut first, mut end) = (0, 0);
                 let mut previous = None;
                 let mut values = Vec::new();
-                for t in times() {
+                for (step_idx, t) in times().enumerate() {
+                    if step_idx.is_multiple_of(256) {
+                        query_context.check_cancelled()?;
+                    }
+
                     while end < s.samples.len() && s.samples[end].timestamp <= t {
                         end += 1;
                     }
+
                     let value = if let Some((function, duration)) = window {
                         if let Some(lower) = t.checked_sub(duration) {
                             while first < end && s.samples[first].timestamp <= lower {
                                 first += 1;
                             }
                         }
+
                         if first == end {
                             continue;
                         }
+
                         let bounds = (first, end);
                         let value = match previous {
                             Some((old, value)) if old == bounds => value,
                             _ => function.evaluate(&s.samples[first..end]),
                         };
+
                         previous = Some((bounds, value));
-                        match value {
-                            f64::INFINITY => "+Inf".to_owned(),
-                            f64::NEG_INFINITY => "-Inf".to_owned(),
-                            _ => value.to_string(),
-                        }
+
+                        format_prom_float(value)
                     } else {
                         if end == 0 || s.samples[end - 1].timestamp < t.saturating_sub(lookback) {
                             continue;
                         }
-                        s.samples[end - 1].value.to_string()
+                        format_prom_float(s.samples[end - 1].value)
                     };
+
                     points += 1;
                     if points > 1_000_000 {
                         return Err(EvaluateError::TooMuchData(
                             "query exceeds 1000000 result points".into(),
                         ));
                     }
+
                     values.push(json!([t as f64 / 1000.0, value]));
                 }
+
                 if values.is_empty() {
                     continue;
                 }
+
                 let metric: serde_json::Map<String, Value> = s
                     .labels
                     .iter()
@@ -497,7 +561,9 @@ pub(crate) fn evaluate(
             }
         }
     }
+
     let result_type = if instant { "vector" } else { "matrix" };
+
     Ok(object([
         ("resultType", result_type.into()),
         ("result", result.into()),
@@ -511,6 +577,15 @@ pub(crate) fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
             .map(|(name, value)| (name.to_owned(), value))
             .collect(),
     )
+}
+
+pub(crate) fn format_prom_float(value: f64) -> String {
+    match value {
+        f64::INFINITY => "+Inf".to_owned(),
+        f64::NEG_INFINITY => "-Inf".to_owned(),
+        v if v.is_nan() => "NaN".to_owned(),
+        v => v.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -565,7 +640,7 @@ mod tests {
         let db = TestDb::new();
         db.write(WriteBatch {
             series: vec![(
-                LabelSet::from_pairs([("__name__", "cpu")]),
+                LabelSet::from_pairs([("__name__", "cpu")]).unwrap(),
                 vec![Sample::new(1000, 2.0), Sample::new(3000, 4.0)],
             )],
         })
@@ -609,10 +684,10 @@ mod tests {
             panic!("expected window expression");
         };
         assert_eq!(duration, 5_400_500);
-        assert!(selector.matches(&LabelSet::from_pairs([
-            ("__name__", "cpu"),
-            ("host", ")]}["),
-        ])));
+        assert!(
+            selector
+                .matches(&LabelSet::from_pairs([("__name__", "cpu"), ("host", ")]}["),]).unwrap())
+        );
         for input in [
             "avg_over_time(cpu[0s])",
             "avg_over_time(cpu[2m1h])",
@@ -638,7 +713,7 @@ mod tests {
         db.write(WriteBatch {
             series: vec![
                 (
-                    LabelSet::from_pairs([("__name__", "cpu"), ("host", "a")]),
+                    LabelSet::from_pairs([("__name__", "cpu"), ("host", "a")]).unwrap(),
                     vec![
                         Sample::new(0, 100.0),
                         Sample::new(1000, 4.0),
@@ -647,7 +722,7 @@ mod tests {
                     ],
                 ),
                 (
-                    LabelSet::from_pairs([("__name__", "cpu"), ("host", "b")]),
+                    LabelSet::from_pairs([("__name__", "cpu"), ("host", "b")]).unwrap(),
                     vec![Sample::new(2000, 8.0)],
                 ),
             ],

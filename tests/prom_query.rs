@@ -36,7 +36,8 @@ async fn queries_merge_disk_and_memory_and_survive_restart() {
     let query_runtime = query_runtime();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Db::open(db_config(dir.path(), 2)).unwrap());
-    let labels = LabelSet::from_pairs([("__name__", "temperature_celsius"), ("host", "a")]);
+    let labels =
+        LabelSet::from_pairs([("__name__", "temperature_celsius"), ("host", "a")]).unwrap();
     for (t, v) in [(1000, 1.0), (2000, 2.0), (3000, 3.0)] {
         db.write(WriteBatch {
             series: vec![(labels.clone(), vec![Sample::new(t, v)])],
@@ -131,7 +132,7 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
     let db = Arc::new(Db::open(db_config(dir.path(), usize::MAX / 2)).unwrap());
     db.write(WriteBatch {
         series: vec![(
-            LabelSet::from_pairs([("__name__", "cpu")]),
+            LabelSet::from_pairs([("__name__", "cpu")]).unwrap(),
             vec![Sample::new(1000, 4.0)],
         )],
     })
@@ -205,15 +206,17 @@ async fn discovers_metrics_and_labels_from_the_catalog_after_restart() {
     db.write(WriteBatch {
         series: vec![
             (
-                LabelSet::from_pairs([("__name__", "memory"), ("host", "z")]),
+                LabelSet::from_pairs([("__name__", "memory"), ("host", "z")]).unwrap(),
                 vec![Sample::new(1, 1.0)],
             ),
             (
-                LabelSet::from_pairs([("__name__", "cpu"), ("host", "b"), ("region", "west")]),
+                LabelSet::from_pairs([("__name__", "cpu"), ("host", "b"), ("region", "west")])
+                    .unwrap(),
                 vec![Sample::new(1, 1.0)],
             ),
             (
-                LabelSet::from_pairs([("__name__", "cpu"), ("host", "a"), ("region", "west")]),
+                LabelSet::from_pairs([("__name__", "cpu"), ("host", "a"), ("region", "west")])
+                    .unwrap(),
                 vec![Sample::new(1, 1.0)],
             ),
         ],
@@ -356,7 +359,8 @@ async fn range_query_rejects_more_than_one_million_result_points() {
             .map(|host| {
                 let host = host.to_string();
                 (
-                    LabelSet::from_pairs([("__name__", "temperature"), ("host", host.as_str())]),
+                    LabelSet::from_pairs([("__name__", "temperature"), ("host", host.as_str())])
+                        .unwrap(),
                     vec![Sample::new(0, 7.0)],
                 )
             })
@@ -396,7 +400,7 @@ async fn range_aggregations_use_the_same_window_across_disk_and_memory() {
     let db = Arc::new(Db::open(db_config(dir.path(), 4)).unwrap());
     let series = |host, samples: &[(u64, f64)]| {
         (
-            LabelSet::from_pairs([("__name__", "temperature"), ("host", host)]),
+            LabelSet::from_pairs([("__name__", "temperature"), ("host", host)]).unwrap(),
             samples.iter().map(|&(t, v)| Sample::new(t, v)).collect(),
         )
     };

@@ -180,7 +180,11 @@ impl SegmentStore {
             let (segment, bytes) = read_segment(&meta.path)?;
             self.metrics.add(Metric::SegmentReads, 1);
             self.metrics.add(Metric::SegmentReadBytes, bytes);
-            for series in segment.series {
+            for (step_idx, series) in segment.series.into_iter().enumerate() {
+                if step_idx.is_multiple_of(256) {
+                    query_context.check_cancelled()?;
+                }
+
                 if let Some(id) = labels.get(&series.labels)
                     && requested.contains(id)
                 {

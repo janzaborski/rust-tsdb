@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+use crate::WriteError;
 use crate::engine::metrics::{METRICS, Metric, Snapshot, unix_millis};
 use crate::{
     Db, WriteBatch,
@@ -15,9 +16,11 @@ pub const DEFAULT_ENGINE_METRICS_INTERVAL: Duration = Duration::from_secs(10);
 /// Renders a snapshot in the Prometheus text exposition format, for `/metrics`.
 pub(crate) fn render_engine_metrics(snapshot: &Snapshot) -> String {
     let mut output = String::new();
+
     for &metric in METRICS {
         if let Some(value) = snapshot[metric as usize] {
             let (name, kind, help) = metric.descriptor();
+
             writeln!(
                 output,
                 "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
@@ -25,6 +28,7 @@ pub(crate) fn render_engine_metrics(snapshot: &Snapshot) -> String {
             .expect("writing to String cannot fail");
         }
     }
+
     output
 }
 
@@ -62,29 +66,35 @@ impl Sampler {
         if self.last_timestamp.is_some_and(|last| timestamp <= last) {
             return None;
         }
+
         let mut batch = WriteBatch { series: Vec::new() };
+
         let mut push = |name: &str, value| {
             batch.series.push((
-                LabelSet::from_pairs([("__name__", name)]),
+                LabelSet::from_pairs([("__name__", name)]).expect("metric name"),
                 vec![Sample::new(timestamp, value)],
             ));
         };
+
         for &metric in METRICS {
             if let Some(value) = snapshot[metric as usize] {
                 push(metric.descriptor().0, value);
             }
         }
+
         if let Some((then, previous)) = self.previous {
             let elapsed = now.duration_since(then).as_secs_f64();
             if elapsed > 0.0 {
                 let delta = |metric: Metric| {
                     Some((snapshot[metric as usize]? - previous[metric as usize]?).max(0.0))
                 };
+
                 for &(name, metric) in RATES {
                     if let Some(value) = delta(metric) {
                         push(&format!("tsdb_engine_{name}"), value / elapsed);
                     }
                 }
+
                 for &(name, total, count) in MEANS {
                     if let (Some(total), Some(count)) = (delta(total), delta(count)) {
                         push(
@@ -95,8 +105,10 @@ impl Sampler {
                 }
             }
         }
+
         self.previous = Some((now, snapshot));
         self.last_timestamp = Some(timestamp);
+
         Some(batch)
     }
 }
@@ -110,16 +122,25 @@ pub async fn run_engine_metrics(
     if interval.is_zero() {
         return;
     }
+
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     let mut sampler = Sampler::default();
+
     loop {
         tokio::select! {
             biased;
             _ = shutdown_token.cancelled() => break,
             _ = ticks.tick() => {}
         }
+
+        if !db.is_running() {
+            break;
+        }
+
         let worker_db = Arc::clone(&db);
+
         let result = tokio::task::spawn_blocking(move || {
             let write = if worker_db.is_running() {
                 let snapshot = worker_db.metric_snapshot();
@@ -132,11 +153,13 @@ pub async fn run_engine_metrics(
             (sampler, write)
         })
         .await;
+
         match result {
             Ok((next, write)) => {
                 sampler = next;
                 match write {
                     Some(Ok(lsn)) => db.wait(lsn).await,
+                    Some(Err(WriteError::Unavailable(_))) => break,
                     Some(Err(error)) => tracing::warn!(%error, "engine metrics write failed"),
                     None => {}
                 }

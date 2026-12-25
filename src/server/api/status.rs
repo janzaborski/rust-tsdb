@@ -34,7 +34,8 @@ pub(super) fn decode_error_status(decode_error: &DecodeError) -> StatusCode {
         | DecodeError::Utf8
         | DecodeError::EmptyLabelName
         | DecodeError::DuplicateLabel(_)
-        | DecodeError::NegativeTimestamp(_) => StatusCode::BAD_REQUEST,
+        | DecodeError::NegativeTimestamp(_)
+        | DecodeError::Labels(_) => StatusCode::BAD_REQUEST,
     }
 }
 

@@ -14,7 +14,7 @@ use super::prom::{error, evaluate_error, json_response, query_executor_error, su
 use super::write::write;
 use crate::engine::{Cancelled, Db, QueryContext, SeriesResult, WriteBatch};
 use crate::model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange};
-use crate::query::object;
+use crate::query::{format_prom_float, object};
 use crate::server::query_executor::QueryExecutor;
 
 #[derive(Deserialize)]
@@ -33,22 +33,21 @@ pub(super) async fn write_json(
     State(db): State<Arc<Db>>,
     Json(body): Json<Vec<WriteSeries>>,
 ) -> Response {
-    let batch = WriteBatch {
-        series: body
+    let mut series = Vec::with_capacity(body.len());
+    for s in body {
+        let labels =
+            match LabelSet::from_pairs(s.labels.iter().map(|(n, v)| (n.as_str(), v.as_str()))) {
+                Ok(labels) => labels,
+                Err(err) => return error(StatusCode::BAD_REQUEST, err.to_string()),
+            };
+        let samples = s
+            .samples
             .into_iter()
-            .map(|s| {
-                let labels =
-                    LabelSet::from_pairs(s.labels.iter().map(|(n, v)| (n.as_str(), v.as_str())));
-                let samples = s
-                    .samples
-                    .into_iter()
-                    .map(|d| Sample::new(d.t, d.v))
-                    .collect();
-                (labels, samples)
-            })
-            .collect(),
-    };
-    write(&db, batch).await
+            .map(|d| Sample::new(d.t, d.v))
+            .collect();
+        series.push((labels, samples));
+    }
+    write(&db, WriteBatch { series }).await
 }
 
 pub(super) async fn read(
@@ -85,7 +84,12 @@ fn to_matrix(results: Vec<SeriesResult>, query_context: &QueryContext) -> Result
         let values: Vec<Value> = series
             .samples
             .iter()
-            .map(|sample| json!([sample.timestamp as f64 / 1000.0, sample.value.to_string()]))
+            .map(|sample| {
+                json!([
+                    sample.timestamp as f64 / 1000.0,
+                    format_prom_float(sample.value)
+                ])
+            })
             .collect();
         result.push(object([
             ("metric", metric.into()),

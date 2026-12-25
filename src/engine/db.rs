@@ -8,7 +8,7 @@ use crate::engine::disk::wal::{AppendError, Durability, Lsn, ReplaySink, Wal, Wa
 use crate::engine::metrics::Snapshot;
 use crate::engine::metrics::{EngineMetrics, Metric};
 use crate::engine::segment_flusher::SegmentFlusher;
-use crate::engine::state::DbStateCell;
+use crate::engine::state::{DbStateManager, Read, Write};
 use crate::engine::{
     DbConfig, DbError, DbState, Index, QueryContext, QueryError, Series, SharedIndex, StorageError,
     WriteError,
@@ -46,7 +46,7 @@ pub(crate) struct DbShared {
     flushing_samples: AtomicUsize,
     pub(crate) metrics: Arc<EngineMetrics>,
     buffer_flush_threshold_samples: usize,
-    db_state: DbStateCell,
+    db_state: DbStateManager,
     durability: Durability,
     max_buffer_samples: usize,
 }
@@ -66,9 +66,11 @@ impl Db {
             segment_flush_interval,
             max_buffer_samples,
         } = db_config;
+
         let metrics = Arc::new(EngineMetrics::default());
         let mut index = Index::new();
         let (disk, latest) = SegmentStore::open(&data_dir, &mut index, Arc::clone(&metrics))?;
+
         for (id, timestamp) in latest {
             if let Some(series) = index.get(id) {
                 series.lock().restore_newest(timestamp);
@@ -79,8 +81,11 @@ impl Db {
             index: &mut index,
             buffered_samples: 0,
         };
+
         let wal = Wal::open(wal_config, &mut replay, Arc::clone(&metrics))?;
+
         metrics.set(Metric::ReplaySamples, replay.buffered_samples as u64);
+
         let active_samples = AtomicUsize::new(replay.buffered_samples);
         let buffered_samples = AtomicUsize::new(replay.buffered_samples);
         let replayed = wal.recovery().last_segment;
@@ -95,7 +100,7 @@ impl Db {
             flushing_samples: AtomicUsize::new(0),
             metrics,
             buffer_flush_threshold_samples: buffer_flush_threshold_samples.get(),
-            db_state: DbStateCell::new(DbState::Running),
+            db_state: DbStateManager::new(),
             disk: RwLock::new(disk),
             wal,
             wal_writer,
@@ -121,9 +126,11 @@ impl Db {
 
     pub fn write(&self, batch: WriteBatch) -> Result<Lsn, WriteError> {
         let result = self.shared.write(batch);
-        if self.shared.buffer_is_full() {
+
+        if result.is_ok() && self.shared.buffer_is_full() {
             self.segment_flusher.wake();
         }
+
         result
     }
 
@@ -146,7 +153,9 @@ impl Db {
 
     pub fn shutdown(&self) -> Result<(), DbError> {
         let result = self.shared.shutdown();
+
         self.segment_flusher.stop();
+
         result
     }
 
@@ -178,25 +187,24 @@ impl Db {
 impl DbShared {
     fn write(&self, batch: WriteBatch) -> Result<Lsn, WriteError> {
         let started = Instant::now();
+
         self.metrics.add(Metric::Offered, batch.sample_count());
         let result = self.write_batch(batch);
         self.metrics.time(Metric::WriteTime, started.elapsed());
         self.metrics.add(Metric::Writes, 1);
+
         if result.is_err() {
             self.metrics.add(Metric::WriteErrors, 1);
         }
+
         result
     }
 
     fn write_batch(&self, batch: WriteBatch) -> Result<Lsn, WriteError> {
-        let generation = self.generation.read().unwrap();
-
-        let db_state = self.db_state();
-        if db_state != DbState::Running {
-            return Err(WriteError::Unavailable(db_state));
-        }
+        let generation = self.db_state.lock_if_running(Read(&self.generation))?;
 
         let buffered_samples = self.buffered_samples.load(Ordering::Relaxed);
+
         if buffered_samples >= self.max_buffer_samples {
             return Err(WriteError::Overloaded {
                 buffered_samples,
@@ -207,6 +215,7 @@ impl DbShared {
         let mut new_series: Vec<Arc<Series>> = Vec::new();
         let mut logging = HashSet::new();
         let mut entries: Vec<(Arc<Series>, Vec<Sample>)> = Vec::new();
+
         for (labels, samples) in batch.series {
             if samples.is_empty() {
                 continue;
@@ -234,9 +243,11 @@ impl DbShared {
         }
 
         let (mut accepted, mut duplicate, mut out_of_order) = (0, 0, 0);
+
         for (series, samples) in entries {
             let mut series = series.lock();
             let mut added = 0;
+
             for s in samples {
                 if series.append(s) {
                     added += 1;
@@ -253,6 +264,7 @@ impl DbShared {
         }
 
         drop(generation);
+
         self.metrics.add(Metric::Accepted, accepted as u64);
         self.metrics.add(Metric::Duplicate, duplicate);
         self.metrics.add(Metric::OutOfOrder, out_of_order);
@@ -263,7 +275,9 @@ impl DbShared {
     async fn wait(&self, lsn: Lsn) {
         if self.durability != Durability::None {
             let started = Instant::now();
+
             self.wal_writer.wait(lsn, self.durability).await;
+
             self.metrics.time(Metric::WaitTime, started.elapsed());
             self.metrics.add(Metric::Waits, 1);
         }
@@ -275,12 +289,8 @@ impl DbShared {
 
     /// Stops accepting writes and queries, then flushes everything buffered.
     fn shutdown(&self) -> Result<(), DbError> {
-        let mut disk = self.disk.write().unwrap();
-        let state = self.db_state();
-        if !state.is_running() {
-            return Err(DbError::Unavailable(state));
-        }
-        self.db_state.store(DbState::Stopped);
+        let mut disk = self.db_state.lock_if_running(Write(&self.disk))?;
+        self.db_state.stop()?;
         self.flush_locked(&mut disk)
     }
 
@@ -289,25 +299,27 @@ impl DbShared {
     }
 
     fn flush_if_at_least(&self, min: usize) -> Result<(), DbError> {
-        let mut disk = self.disk.write().unwrap();
-        let state = self.db_state();
-        if !state.is_running() {
-            return Err(DbError::Unavailable(state));
-        }
+        let mut disk = self.db_state.lock_if_running(Write(&self.disk))?;
+
         if self.buffered_samples.load(Ordering::Relaxed) < min {
             return Ok(());
         }
+
         self.flush_locked(&mut disk)
     }
 
     fn flush_locked(&self, disk: &mut SegmentStore) -> Result<(), DbError> {
         let started = Instant::now();
+
         let result = self.flush_to_disk(disk);
+
         self.metrics.time(Metric::FlushTime, started.elapsed());
         self.metrics.add(Metric::Flushes, 1);
+
         if result.is_err() {
             self.metrics.add(Metric::FlushErrors, 1);
         }
+
         result
     }
 
@@ -320,6 +332,7 @@ impl DbShared {
         };
 
         let mut taken = 0;
+
         let table: Vec<(Arc<Series>, Vec<Sample>)> = self
             .index
             .series(&[])
@@ -340,14 +353,19 @@ impl DbShared {
             .collect();
 
         let result = disk.flush(&table);
+
         drop(table);
+
         self.flushing_samples.fetch_sub(taken, Ordering::Relaxed);
+
         if let Err(e) = result {
-            self.db_state.store(DbState::Failed);
+            let _ = self.db_state.fail();
             return Err(e.into());
         }
+
         self.buffered_samples.fetch_sub(taken, Ordering::Relaxed);
         self.metrics.add(Metric::Flushed, taken as u64);
+
         let cut = self.wal.wait_cut(ticket);
         self.wal.remove_through(cut)?;
 
@@ -390,9 +408,12 @@ impl DbShared {
         query_context: &QueryContext,
     ) -> Result<Vec<SeriesResult>, QueryError> {
         let started = Instant::now();
+
         let result = self.query_range(matchers, range, query_context);
+
         self.metrics.time(Metric::QueryTime, started.elapsed());
         self.metrics.add(Metric::Queries, 1);
+
         match &result {
             Ok(series) => {
                 self.metrics.add(Metric::Matched, series.len() as u64);
@@ -418,11 +439,8 @@ impl DbShared {
                 end: range.end,
             });
         }
-        let disk = self.disk.read().unwrap();
-        let state = self.db_state();
-        if !state.is_running() {
-            return Err(QueryError::Unavailable(state));
-        }
+
+        let disk = self.db_state.lock_if_running(Read(&self.disk))?;
 
         let series = self.index.series(matchers);
         let ids: Vec<SeriesId> = series.iter().map(|s| s.id).collect();
@@ -433,7 +451,12 @@ impl DbShared {
 
         let mut disk_samples = disk.read(&ids, &labels, range, query_context)?;
         let mut out = Vec::with_capacity(series.len());
-        for series in series {
+
+        for (step_idx, series) in series.into_iter().enumerate() {
+            if step_idx.is_multiple_of(256) {
+                query_context.check_cancelled()?;
+            }
+
             let mut samples = disk_samples.remove(&series.id).unwrap_or_default();
 
             {
@@ -448,11 +471,12 @@ impl DbShared {
                 samples,
             });
         }
+
         Ok(out)
     }
 
     fn db_state(&self) -> DbState {
-        self.db_state.load()
+        self.db_state.get_state()
     }
 
     pub(crate) fn buffer_is_full(&self) -> bool {
@@ -548,7 +572,7 @@ mod tests {
     }
 
     fn labels(host: &str) -> LabelSet {
-        LabelSet::from_pairs([("host", host)])
+        LabelSet::from_pairs([("host", host)]).unwrap()
     }
 
     struct TestDir(PathBuf);

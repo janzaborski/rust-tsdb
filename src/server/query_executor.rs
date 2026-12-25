@@ -1,19 +1,19 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use thiserror::Error;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_util::sync::CancellationToken;
 
-use crate::engine::QueryContext;
+use crate::engine::{CancelReason, QueryCancellation, QueryContext};
 use crate::server::QueryConfig;
 
 /// Runtime running queries
 pub struct QueryRuntime {
     runtime: Option<Runtime>,
     query_slots: QuerySlots,
-    cancel_all: CancellationToken,
+    shut_down: Arc<AtomicBool>,
     query_config: QueryConfig,
 }
 
@@ -76,7 +76,7 @@ impl QueryRuntime {
         Ok(Self {
             runtime: Some(runtime),
             query_slots: QuerySlots::new(query_config),
-            cancel_all: CancellationToken::new(),
+            shut_down: Arc::new(AtomicBool::new(false)),
             query_config: query_config.clone(),
         })
     }
@@ -89,6 +89,8 @@ impl QueryRuntime {
 impl Drop for QueryRuntime {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
+            self.shut_down.store(true, Ordering::Release);
+            self.query_slots.running.close();
             runtime.shutdown_background();
         }
     }
@@ -99,7 +101,7 @@ impl Drop for QueryRuntime {
 pub struct QueryExecutor {
     query_runtime_handle: Handle,
     query_slots: QuerySlots,
-    cancel_all: CancellationToken,
+    shut_down: Arc<AtomicBool>,
     query_config: QueryConfig,
 }
 
@@ -121,6 +123,33 @@ pub(crate) enum QueryExecutorError {
     TimedOut,
 }
 
+struct CancelGuard(Option<Arc<AtomicU8>>);
+
+impl CancelGuard {
+    fn cancel(mut self, reason: CancelReason) {
+        if let Some(slot) = self.0.take() {
+            slot.store(reason as u8, Ordering::Release);
+        }
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take() {
+            let _ = slot.compare_exchange(
+                0,
+                CancelReason::ClientDisconnected as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+}
+
 impl QueryExecutor {
     pub fn new(query_runtime: &QueryRuntime) -> Self {
         let runtime = query_runtime
@@ -130,7 +159,7 @@ impl QueryExecutor {
         Self {
             query_runtime_handle: runtime.handle().clone(),
             query_slots: query_runtime.query_slots.clone(),
-            cancel_all: query_runtime.cancel_all.clone(),
+            shut_down: Arc::clone(&query_runtime.shut_down),
             query_config: query_runtime.query_config.clone(),
         }
     }
@@ -145,10 +174,14 @@ impl QueryExecutor {
         T: Send + 'static,
     {
         let query_slot = self.query_slots.acquire().await?;
-        let cancellation = self.cancel_all.child_token();
-        let _cancel_on_drop = cancellation.clone().drop_guard();
-        let query_context =
-            QueryContext::new(cancellation, self.query_config.max_query_samples.get());
+
+        let local_reason = Arc::new(AtomicU8::new(0));
+        let cancel_guard = CancelGuard(Some(Arc::clone(&local_reason)));
+
+        let query_context = QueryContext::new(
+            QueryCancellation::new(Arc::clone(&self.shut_down), local_reason),
+            self.query_config.max_query_samples.get(),
+        );
 
         let join_handle = self.query_runtime_handle.spawn(async move {
             let _query_slot = query_slot;
@@ -159,12 +192,25 @@ impl QueryExecutor {
             .into_iter()
             .chain(limit(self.query_config.query_timeout))
             .min();
+
         let joined = match query_timeout {
-            Some(query_timeout) => tokio::time::timeout(query_timeout, join_handle)
-                .await
-                .map_err(|_elapsed| QueryExecutorError::TimedOut)?,
-            None => join_handle.await,
+            Some(query_timeout) => match tokio::time::timeout(query_timeout, join_handle).await {
+                Ok(joined) => {
+                    cancel_guard.disarm();
+                    joined
+                }
+                Err(_elapsed) => {
+                    cancel_guard.cancel(CancelReason::TimedOut);
+                    return Err(QueryExecutorError::TimedOut);
+                }
+            },
+            None => {
+                let joined = join_handle.await;
+                cancel_guard.disarm();
+                joined
+            }
         };
+
         joined.map_err(|join_error| {
             if join_error.is_panic() {
                 QueryExecutorError::Panicked
@@ -176,7 +222,7 @@ impl QueryExecutor {
 
     pub(crate) fn shut_down(&self) {
         self.query_slots.running.close();
-        self.cancel_all.cancel();
+        self.shut_down.store(true, Ordering::Release);
     }
 
     pub(crate) fn query_config(&self) -> &QueryConfig {

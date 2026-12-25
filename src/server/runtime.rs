@@ -102,6 +102,7 @@ impl ServerRuntime {
                 query_executor.shut_down();
             }
         };
+
         let served = axum::serve(listener, router)
             .with_graceful_shutdown(stop_serving)
             .await;
@@ -110,8 +111,9 @@ impl ServerRuntime {
         background_tasks.close();
         background_tasks.wait().await;
         drop(query_runtime);
+        let shutdown = db.shutdown();
         served?;
-        db.shutdown()?;
+        shutdown?;
 
         Ok(())
     }

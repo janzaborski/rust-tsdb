@@ -1,4 +1,6 @@
 use super::status::{query_error_status, query_executor_error_status};
+use crate::engine::CancelReason;
+use crate::engine::metrics::unix_millis;
 use crate::server::query_executor::{QueryExecutor, QueryExecutorError};
 use crate::{
     engine::{Cancelled, Db, QueryContext, QueryError},
@@ -20,7 +22,6 @@ use std::{
     collections::{BTreeSet, HashMap},
     io,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub async fn instant_get(
@@ -108,6 +109,7 @@ fn discovery_params(params: CatalogParams) -> Result<(Vec<query::Selector>, usiz
     let (mut start, mut end) = (None, None);
     let mut limit = 0;
     let mut selectors = Vec::new();
+
     for (key, value) in params {
         match key.as_str() {
             "start" => start = Some(query::timestamp(&value)?),
@@ -117,11 +119,13 @@ fn discovery_params(params: CatalogParams) -> Result<(Vec<query::Selector>, usiz
             _ => {}
         }
     }
+
     if let (Some(start), Some(end)) = (start, end)
         && start > end
     {
         return Err("start must not exceed end".into());
     }
+
     Ok((selectors, limit))
 }
 
@@ -134,40 +138,55 @@ async fn discover(
     if !db.is_running() {
         return query_error(&QueryError::Unavailable(db.db_state()));
     }
+
     let (selectors, limit) = match discovery_params(params) {
         Ok(params) => params,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
+
     let result = query_executor
         .run(None, move |query_context| {
             let mut values = if selectors.is_empty() {
                 let mut values = db.catalog(name.as_deref());
                 values.sort_unstable();
+
                 values
             } else {
                 let mut values = BTreeSet::new();
+
                 for selector in selectors {
-                    for labels in db.series_labels(&selector.index_matchers()) {
-                        if !selector.matches(&labels) {
-                            continue;
+                    query_context.check_cancelled()?;
+
+                    for (step_index, labels) in db
+                        .series_labels(&selector.index_matchers())
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if step_index.is_multiple_of(256) {
+                            query_context.check_cancelled()?;
                         }
+
                         match &name {
                             None => values.extend(labels.iter().map(|(key, _)| key.to_owned())),
                             Some(name) => values.extend(labels.get(name).map(str::to_owned)),
                         }
                     }
                 }
+
                 values.into_iter().collect()
             };
+
             if limit > 0 {
                 values.truncate(limit);
             }
+
             success_body(&values, &query_context)
         })
         .await;
+
     match result {
         Ok(Ok(body)) => json_response(body),
-        Ok(Err(Cancelled)) => cancelled_error(),
+        Ok(Err(cancelled)) => cancelled_error(cancelled),
         Err(query_executor_error_value) => query_executor_error(&query_executor_error_value),
     }
 }
@@ -179,6 +198,7 @@ pub(super) fn error(status: StatusCode, message: String) -> Response {
         StatusCode::SERVICE_UNAVAILABLE => "unavailable",
         _ => "internal",
     };
+
     error_with_type(status, error_type, message)
 }
 
@@ -194,20 +214,23 @@ fn error_with_type(status: StatusCode, error_type: &str, message: String) -> Res
         .into_response()
 }
 
+#[derive(Serialize)]
+struct Success<'a, T> {
+    status: &'static str,
+    data: &'a T,
+}
+
 pub(super) fn success_body(
     data: &impl Serialize,
     query_context: &QueryContext,
 ) -> Result<Bytes, Cancelled> {
-    #[derive(Serialize)]
-    struct Success<'a, T> {
-        status: &'static str,
-        data: &'a T,
-    }
     let mut writer = CancellableWriter {
         bytes: Vec::new(),
         written_since_check: 0,
         query_context,
+        cancelled: None,
     };
+
     match serde_json::to_writer(
         &mut writer,
         &Success {
@@ -216,7 +239,9 @@ pub(super) fn success_body(
         },
     ) {
         Ok(()) => Ok(writer.bytes.into()),
-        Err(error) if error.is_io() => Err(Cancelled),
+        Err(error) if error.is_io() => Err(writer
+            .cancelled
+            .expect("only cancellation fails writing to Vec")),
         Err(error) => unreachable!("query results always serialize: {error}"),
     }
 }
@@ -225,6 +250,7 @@ struct CancellableWriter<'a> {
     bytes: Vec<u8>,
     written_since_check: usize,
     query_context: &'a QueryContext,
+    cancelled: Option<Cancelled>,
 }
 
 impl CancellableWriter<'_> {
@@ -234,13 +260,17 @@ impl CancellableWriter<'_> {
 impl io::Write for CancellableWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.written_since_check += bytes.len();
+
         if self.written_since_check >= Self::CHECK_EVERY_BYTES {
             self.written_since_check = 0;
-            self.query_context
-                .check_cancelled()
-                .map_err(io::Error::other)?;
+            if let Err(cancelled) = self.query_context.check_cancelled() {
+                self.cancelled = Some(cancelled);
+                return Err(io::Error::other(cancelled));
+            }
         }
+
         self.bytes.extend_from_slice(bytes);
+
         Ok(bytes.len())
     }
 
@@ -253,13 +283,18 @@ pub(super) fn json_response(body: Bytes) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-fn cancelled_error() -> Response {
-    query_executor_error(&QueryExecutorError::ShutDown)
+fn cancelled_error(cancelled: Cancelled) -> Response {
+    match cancelled.0 {
+        CancelReason::TimedOut => timeout_error(cancelled.to_string()),
+        CancelReason::Shutdown | CancelReason::ClientDisconnected => {
+            error(StatusCode::SERVICE_UNAVAILABLE, cancelled.to_string())
+        }
+    }
 }
 
 fn query_error(query_error: &QueryError) -> Response {
     match query_error {
-        QueryError::Cancelled(Cancelled) => cancelled_error(),
+        QueryError::Cancelled(cancelled) => cancelled_error(*cancelled),
         _ => error(query_error_status(query_error), query_error.to_string()),
     }
 }
@@ -296,21 +331,22 @@ async fn run(
     if !db.is_running() {
         return query_error(&QueryError::Unavailable(db.db_state()));
     }
+
     let params = || -> Result<_, String> {
         let get = |k: &str| {
             p.get(k)
                 .map(String::as_str)
                 .ok_or_else(|| format!("missing {k}"))
         };
+
         let expr = query::parse(get("query")?)?;
+
         let (start, end, step) = if instant {
             let t = match p.get("time") {
                 Some(t) => query::timestamp(t)?,
-                None => SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as u64,
+                None => unix_millis(),
             };
+
             (t, t, 1)
         } else {
             (
