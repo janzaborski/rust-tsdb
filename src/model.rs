@@ -62,11 +62,13 @@ impl LabelSet {
             pairs.windows(2).all(|w| w[0].0 < w[1].0),
             "sorted, unique names"
         );
+
         let len: usize = pairs.iter().map(|(n, v)| n.len() + v.len()).sum();
         assert!(len <= u32::MAX as usize, "label set too large");
 
         let mut data = Vec::with_capacity(len);
         let mut offsets = Vec::with_capacity(pairs.len());
+
         for (name, value) in pairs {
             let name_start = data.len() as u32;
             data.extend_from_slice(name.as_bytes());
@@ -77,6 +79,7 @@ impl LabelSet {
                 value_start,
             });
         }
+
         Self::from_valid_parts(data.into_boxed_slice(), offsets.into_boxed_slice())
     }
 
@@ -106,13 +109,17 @@ impl LabelSet {
                 o.value_start as usize,
                 value_end as usize,
             );
-            if !(n <= v && v <= e) || !text.is_char_boundary(n) || !text.is_char_boundary(v) {
+
+            if !(n < v && v < e) || !text.is_char_boundary(n) || !text.is_char_boundary(v) {
                 return None;
             }
+
             let name = &text[n..v];
+
             if prev_name.is_some_and(|p| p >= name) {
                 return None;
             }
+
             prev_name = Some(name);
         }
 

@@ -19,5 +19,6 @@ pub use db::{Db, SeriesResult, WriteBatch};
 pub use error::{DbError, QueryError, StorageError, WriteError};
 pub use memory::index::{Index, SharedIndex};
 pub use memory::series::Series;
-pub use query_context::{Cancelled, QueryContext, TooManySamples};
+pub(crate) use query_context::QueryCancellation;
+pub use query_context::{CancelReason, Cancelled, QueryContext, TooManySamples};
 pub use state::DbState;

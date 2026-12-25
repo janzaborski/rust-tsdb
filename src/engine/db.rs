@@ -452,7 +452,11 @@ impl DbShared {
         let mut disk_samples = disk.read(&ids, &labels, range, query_context)?;
         let mut out = Vec::with_capacity(series.len());
 
-        for series in series {
+        for (step_idx, series) in series.into_iter().enumerate() {
+            if step_idx.is_multiple_of(256) {
+                query_context.check_cancelled()?;
+            }
+
             let mut samples = disk_samples.remove(&series.id).unwrap_or_default();
 
             {
