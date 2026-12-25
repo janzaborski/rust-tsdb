@@ -115,13 +115,16 @@ pub(crate) type Snapshot = [Option<f64>; METRICS.len()];
 impl DbShared {
     pub(crate) fn metric_snapshot(&self) -> Snapshot {
         let metrics = &self.metrics;
+
         let mut snapshot = metrics
             .values
             .each_ref()
             .map(|value| Some(value.load(Relaxed) as f64));
+
         let (series, names) = self.metric_index_counts();
         snapshot[Series as usize] = Some(series as f64);
         snapshot[Names as usize] = Some(names as f64);
+
         let (buffered, flushing, threshold, max_buffer) = self.metric_buffer_counts();
         snapshot[Buffered as usize] = Some(buffered as f64);
         snapshot[Flushing as usize] = Some(flushing as f64);
@@ -129,6 +132,7 @@ impl DbShared {
         snapshot[MaxBuffer as usize] = Some(max_buffer as f64);
         snapshot[Occupancy as usize] = Some((buffered + flushing) as f64 / max_buffer as f64);
         snapshot[BufferBytes as usize] = Some(buffered as f64 * size_of::<Sample>() as f64);
+
         let (queued, appended, written, waiters) = self.metric_wal_progress();
         snapshot[WalQueue as usize] = Some(queued as f64);
         snapshot[WalBacklog as usize] = Some(appended.saturating_sub(written) as f64);
@@ -146,10 +150,13 @@ impl DbShared {
         ] {
             snapshot[metric as usize] = snapshot[metric as usize].map(|ns| ns / 1e9);
         }
+
         snapshot[Ready as usize] = Some(u8::from(self.is_running()).into());
         snapshot[Started as usize] = Some(metrics.start_ms as f64 / 1000.0);
         snapshot[Uptime as usize] = Some(metrics.started.elapsed().as_secs_f64());
+
         process_snapshot(&mut snapshot);
+
         snapshot
     }
 }
@@ -165,6 +172,7 @@ fn process_snapshot(snapshot: &mut Snapshot) {
     for metric in [Rss, PeakRss, Threads, Cpu] {
         snapshot[metric as usize] = None;
     }
+
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -181,7 +189,9 @@ fn process_snapshot(snapshot: &mut Snapshot) {
                     .map(|value| value * scale);
             }
         }
+
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+
         // getrusage initializes the output on success.
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
             let usage = unsafe { usage.assume_init() };
