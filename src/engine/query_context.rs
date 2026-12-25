@@ -33,7 +33,7 @@ impl std::fmt::Display for CancelReason {
     }
 }
 
-#[derive(Clone, Copy, Debug, Error)]
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[error("query cancelled: {0}")]
 pub struct Cancelled(pub CancelReason);
 

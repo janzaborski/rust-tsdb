@@ -89,6 +89,8 @@ impl QueryRuntime {
 impl Drop for QueryRuntime {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
+            self.shut_down.store(true, Ordering::Release);
+            self.query_slots.running.close();
             runtime.shutdown_background();
         }
     }
@@ -126,7 +128,7 @@ struct CancelGuard(Option<Arc<AtomicU8>>);
 impl CancelGuard {
     fn cancel(mut self, reason: CancelReason) {
         if let Some(slot) = self.0.take() {
-            let _ = slot.compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire);
+            slot.store(reason as u8, Ordering::Release);
         }
     }
 
