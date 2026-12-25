@@ -468,7 +468,7 @@ pub(crate) fn evaluate(
         Expr::Scalar(v) => {
             if instant {
                 return Ok(
-                    json!({"resultType":"scalar","result":[start as f64/1000.0,v.to_string()]}),
+                    json!({"resultType":"scalar","result":[start as f64/1000.0,format_prom_float(v)]}),
                 );
             }
             result.push(json!({"metric":{},"values":times().map(|t| json!([t as f64/1000.0,v.to_string()])).collect::<Vec<_>>()}));
@@ -524,16 +524,12 @@ pub(crate) fn evaluate(
 
                         previous = Some((bounds, value));
 
-                        match value {
-                            f64::INFINITY => "+Inf".to_owned(),
-                            f64::NEG_INFINITY => "-Inf".to_owned(),
-                            _ => value.to_string(),
-                        }
+                        format_prom_float(value)
                     } else {
                         if end == 0 || s.samples[end - 1].timestamp < t.saturating_sub(lookback) {
                             continue;
                         }
-                        s.samples[end - 1].value.to_string()
+                        format_prom_float(s.samples[end - 1].value)
                     };
 
                     points += 1;
@@ -581,6 +577,15 @@ pub(crate) fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
             .map(|(name, value)| (name.to_owned(), value))
             .collect(),
     )
+}
+
+pub(crate) fn format_prom_float(value: f64) -> String {
+    match value {
+        f64::INFINITY => "+Inf".to_owned(),
+        f64::NEG_INFINITY => "-Inf".to_owned(),
+        v if v.is_nan() => "NaN".to_owned(),
+        v => v.to_string(),
+    }
 }
 
 #[cfg(test)]

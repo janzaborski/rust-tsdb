@@ -1,5 +1,6 @@
 use super::status::{query_error_status, query_executor_error_status};
 use crate::engine::CancelReason;
+use crate::engine::metrics::unix_millis;
 use crate::server::query_executor::{QueryExecutor, QueryExecutorError};
 use crate::{
     engine::{Cancelled, Db, QueryContext, QueryError},
@@ -21,7 +22,6 @@ use std::{
     collections::{BTreeSet, HashMap},
     io,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub async fn instant_get(
@@ -344,10 +344,7 @@ async fn run(
         let (start, end, step) = if instant {
             let t = match p.get("time") {
                 Some(t) => query::timestamp(t)?,
-                None => SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as u64,
+                None => unix_millis(),
             };
 
             (t, t, 1)

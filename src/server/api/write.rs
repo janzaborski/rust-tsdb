@@ -24,6 +24,7 @@ pub(super) async fn remote_write(
     if let Err(e) = check_remote_headers(&headers) {
         return e.into_response();
     }
+
     match decode::decompress(&body, api_config.max_decompressed_body_bytes.get())
         .and_then(|raw| decode::decode_write_request(&raw))
     {
@@ -41,28 +42,35 @@ fn check_remote_headers(headers: &HeaderMap) -> Result<(), (StatusCode, String)>
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
     };
+
     let content_type = value(header::CONTENT_TYPE);
-    let supported = content_type.starts_with("application/x-protobuf")
-        && content_type
-            .split(';')
-            .filter_map(|p| p.trim().strip_prefix("proto="))
-            .all(|p| p == "prometheus.WriteRequest");
+    let mut parts = content_type.split(';').map(str::trim);
+    let supported = parts
+        .next()
+        .is_some_and(|media| media.eq_ignore_ascii_case("application/x-protobuf"))
+        && parts
+            .filter_map(|param| param.strip_prefix("proto="))
+            .all(|proto| proto.trim_matches('"') == "prometheus.WriteRequest");
+
     if !supported {
         let msg = format!("unsupported content type {content_type:?}");
         return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, msg));
     }
+
     if !value(header::CONTENT_ENCODING).eq_ignore_ascii_case("snappy") {
         return Err((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "expected Content-Encoding: snappy".into(),
         ));
     }
+
     Ok(())
 }
 
 pub(super) async fn write(db: &Db, batch: WriteBatch) -> Response {
     db.metrics()
         .add(Metric::ClientSamples, batch.sample_count());
+
     match db.write(batch) {
         Ok(lsn) => {
             db.wait(lsn).await;
@@ -71,12 +79,14 @@ pub(super) async fn write(db: &Db, batch: WriteBatch) -> Response {
         Err(write_error) => {
             let mut response =
                 (write_error_status(&write_error), write_error.to_string()).into_response();
+
             if matches!(write_error, WriteError::Overloaded { .. }) {
                 response.headers_mut().insert(
                     header::RETRY_AFTER,
                     HeaderValue::from(OVERLOADED_RETRY_AFTER_SECONDS),
                 );
             }
+
             response
         }
     }

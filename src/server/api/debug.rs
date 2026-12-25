@@ -14,7 +14,7 @@ use super::prom::{error, evaluate_error, json_response, query_executor_error, su
 use super::write::write;
 use crate::engine::{Cancelled, Db, QueryContext, SeriesResult, WriteBatch};
 use crate::model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange};
-use crate::query::object;
+use crate::query::{format_prom_float, object};
 use crate::server::query_executor::QueryExecutor;
 
 #[derive(Deserialize)]
@@ -84,7 +84,12 @@ fn to_matrix(results: Vec<SeriesResult>, query_context: &QueryContext) -> Result
         let values: Vec<Value> = series
             .samples
             .iter()
-            .map(|sample| json!([sample.timestamp as f64 / 1000.0, sample.value.to_string()]))
+            .map(|sample| {
+                json!([
+                    sample.timestamp as f64 / 1000.0,
+                    format_prom_float(sample.value)
+                ])
+            })
             .collect();
         result.push(object([
             ("metric", metric.into()),
