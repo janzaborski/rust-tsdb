@@ -16,14 +16,14 @@ pub enum DbError {
     Config(String),
 
     #[error("database state: {0}")]
-    Unavailable(DbState),
+    Unavailable(#[from] DbState),
 }
 
 /// Errors from `Db::write`.
 #[derive(Error, Debug)]
 pub enum WriteError {
     #[error("database state: {0}")]
-    Unavailable(DbState),
+    Unavailable(#[from] DbState),
 
     #[error("write too large: {0} bytes")]
     TooLarge(usize),
@@ -42,7 +42,7 @@ pub enum QueryError {
     InvalidTimeRange { start: u64, end: u64 },
 
     #[error("database state: {0}")]
-    Unavailable(DbState),
+    Unavailable(#[from] DbState),
 
     #[error(transparent)]
     Storage(#[from] StorageError),

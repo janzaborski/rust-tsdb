@@ -8,7 +8,7 @@ use crate::engine::disk::wal::{AppendError, Durability, Lsn, ReplaySink, Wal, Wa
 use crate::engine::metrics::Snapshot;
 use crate::engine::metrics::{EngineMetrics, Metric};
 use crate::engine::segment_flusher::SegmentFlusher;
-use crate::engine::state::DbStateCell;
+use crate::engine::state::{DbStateManager, Read, Write};
 use crate::engine::{
     DbConfig, DbError, DbState, Index, QueryContext, QueryError, Series, SharedIndex, StorageError,
     WriteError,
@@ -46,7 +46,7 @@ pub(crate) struct DbShared {
     flushing_samples: AtomicUsize,
     pub(crate) metrics: Arc<EngineMetrics>,
     buffer_flush_threshold_samples: usize,
-    db_state: DbStateCell,
+    db_state: DbStateManager,
     durability: Durability,
     max_buffer_samples: usize,
 }
@@ -95,7 +95,7 @@ impl Db {
             flushing_samples: AtomicUsize::new(0),
             metrics,
             buffer_flush_threshold_samples: buffer_flush_threshold_samples.get(),
-            db_state: DbStateCell::new(DbState::Running),
+            db_state: DbStateManager::new(),
             disk: RwLock::new(disk),
             wal,
             wal_writer,
@@ -189,12 +189,7 @@ impl DbShared {
     }
 
     fn write_batch(&self, batch: WriteBatch) -> Result<Lsn, WriteError> {
-        let generation = self.generation.read().unwrap();
-
-        let db_state = self.db_state();
-        if db_state != DbState::Running {
-            return Err(WriteError::Unavailable(db_state));
-        }
+        let generation = self.db_state.lock_if_running(Read(&self.generation))?;
 
         let buffered_samples = self.buffered_samples.load(Ordering::Relaxed);
         if buffered_samples >= self.max_buffer_samples {
@@ -275,12 +270,8 @@ impl DbShared {
 
     /// Stops accepting writes and queries, then flushes everything buffered.
     fn shutdown(&self) -> Result<(), DbError> {
-        let mut disk = self.disk.write().unwrap();
-        let state = self.db_state();
-        if !state.is_running() {
-            return Err(DbError::Unavailable(state));
-        }
-        self.db_state.store(DbState::Stopped);
+        let mut disk = self.db_state.lock_if_running(Write(&self.disk))?;
+        self.db_state.stop()?;
         self.flush_locked(&mut disk)
     }
 
@@ -289,11 +280,7 @@ impl DbShared {
     }
 
     fn flush_if_at_least(&self, min: usize) -> Result<(), DbError> {
-        let mut disk = self.disk.write().unwrap();
-        let state = self.db_state();
-        if !state.is_running() {
-            return Err(DbError::Unavailable(state));
-        }
+        let mut disk = self.db_state.lock_if_running(Write(&self.disk))?;
         if self.buffered_samples.load(Ordering::Relaxed) < min {
             return Ok(());
         }
@@ -343,7 +330,7 @@ impl DbShared {
         drop(table);
         self.flushing_samples.fetch_sub(taken, Ordering::Relaxed);
         if let Err(e) = result {
-            self.db_state.store(DbState::Failed);
+            let _ = self.db_state.fail();
             return Err(e.into());
         }
         self.buffered_samples.fetch_sub(taken, Ordering::Relaxed);
@@ -418,11 +405,7 @@ impl DbShared {
                 end: range.end,
             });
         }
-        let disk = self.disk.read().unwrap();
-        let state = self.db_state();
-        if !state.is_running() {
-            return Err(QueryError::Unavailable(state));
-        }
+        let disk = self.db_state.lock_if_running(Read(&self.disk))?;
 
         let series = self.index.series(matchers);
         let ids: Vec<SeriesId> = series.iter().map(|s| s.id).collect();
@@ -452,7 +435,7 @@ impl DbShared {
     }
 
     fn db_state(&self) -> DbState {
-        self.db_state.load()
+        self.db_state.get_state()
     }
 
     pub(crate) fn buffer_is_full(&self) -> bool {
