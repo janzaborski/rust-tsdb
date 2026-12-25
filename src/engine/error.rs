@@ -1,7 +1,7 @@
 use thiserror::Error;
 
-use crate::engine::DbState;
 use crate::engine::disk::wal::WalError;
+use crate::engine::{Cancelled, DbState, TooManySamples};
 
 /// Errors from opening, flushing and shutting down the database.
 #[derive(Error, Debug)]
@@ -16,17 +16,23 @@ pub enum DbError {
     Config(String),
 
     #[error("database state: {0}")]
-    Unavailable(DbState),
+    Unavailable(#[from] DbState),
 }
 
 /// Errors from `Db::write`.
 #[derive(Error, Debug)]
 pub enum WriteError {
     #[error("database state: {0}")]
-    Unavailable(DbState),
+    Unavailable(#[from] DbState),
 
     #[error("write too large: {0} bytes")]
     TooLarge(usize),
+
+    #[error("buffer is full ({buffered_samples} of {max_buffer_samples} samples), retry later")]
+    Overloaded {
+        buffered_samples: usize,
+        max_buffer_samples: usize,
+    },
 }
 
 /// Errors from `Db::query`.
@@ -36,10 +42,16 @@ pub enum QueryError {
     InvalidTimeRange { start: u64, end: u64 },
 
     #[error("database state: {0}")]
-    Unavailable(DbState),
+    Unavailable(#[from] DbState),
 
     #[error(transparent)]
     Storage(#[from] StorageError),
+
+    #[error(transparent)]
+    Cancelled(#[from] Cancelled),
+
+    #[error(transparent)]
+    TooManySamples(#[from] TooManySamples),
 }
 
 #[derive(Error, Debug)]

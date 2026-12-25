@@ -1,6 +1,5 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -10,9 +9,12 @@ use tsdb::engine::disk::wal::{
     DEFAULT_SYNC_INTERVAL, DEFAULT_USE_WRITEBACK, Durability, GroupCommit, WalConfig,
 };
 use tsdb::{
-    ApiConfig, DEFAULT_DURABILITY, DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
-    DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,
-    Db, DbConfig, router, run_engine_metrics,
+    ApiConfig, DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES, DEFAULT_DURABILITY,
+    DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
+    DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_QUERY_SAMPLES, DEFAULT_MAX_QUEUED_QUERIES,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS, DEFAULT_QUERY_QUEUE_TIMEOUT,
+    DEFAULT_QUERY_TIMEOUT, DEFAULT_SEGMENT_FLUSH_INTERVAL, DbConfig, QueryConfig, ServerConfig,
+    ServerRuntime,
 };
 
 const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:9090";
@@ -34,12 +36,22 @@ struct Args {
     wal_dir: Option<PathBuf>,
 
     /// In-memory samples that trigger a flush to a data segment.
-    #[arg(long, default_value_t = DEFAULT_MAX_BUFFER_SAMPLES)]
-    max_buffer_samples: NonZeroUsize,
+    #[arg(long, default_value_t = DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES)]
+    buffer_flush_threshold_samples: NonZeroUsize,
+
+    /// Longest time a sample stays only in memory and the WAL before it is flushed
+    /// to a data segment, e.g. 10m. Use 0 to flush only when the buffer is full.
+    #[arg(long, default_value_t = humantime::Duration::from(DEFAULT_SEGMENT_FLUSH_INTERVAL))]
+    segment_flush_interval: humantime::Duration,
 
     /// What a write waits for before it is acknowledged: none or written.
     #[arg(long, default_value_t = DEFAULT_DURABILITY)]
     durability: Durability,
+
+    /// Buffered samples above which writes are refused with 503 until a flush
+    /// catches up. Must not be below --buffer-flush-threshold-samples.
+    #[arg(long, default_value_t = DEFAULT_MAX_BUFFER_SAMPLES)]
+    max_buffer_samples: NonZeroUsize,
 
     /// Maximum age of a sample for plain metric selectors, e.g. 5m or 30s.
     /// Use 0 for exact timestamps.
@@ -54,6 +66,25 @@ struct Args {
     #[arg(long, default_value_t = humantime::Duration::from(DEFAULT_ENGINE_METRICS_INTERVAL))]
     engine_metrics_interval: humantime::Duration,
 
+    /// Worker threads that run queries. Defaults to half the CPUs, at least one.
+    #[arg(long)]
+    query_threads: Option<NonZeroUsize>,
+
+    /// Longest a query may wait for a query thread, e.g. 10s. Longer ones get 503.
+    /// Use 0 to wait as long as the client does.
+    #[arg(long, default_value_t = humantime::Duration::from(DEFAULT_QUERY_QUEUE_TIMEOUT))]
+    query_queue_timeout: humantime::Duration,
+
+    /// Longest a query may run once it has a thread, e.g. 2m. Longer ones get 503
+    /// with errorType "timeout". Use 0 for no limit: a query always stops when its
+    /// client disconnects, and a request can set its own limit with `timeout`.
+    #[arg(long, default_value_t = humantime::Duration::from(DEFAULT_QUERY_TIMEOUT))]
+    query_timeout: humantime::Duration,
+
+    /// Samples one query may load, 16 bytes each. A larger query gets 422.
+    #[arg(long, default_value_t = DEFAULT_MAX_QUERY_SAMPLES)]
+    max_query_samples: NonZeroUsize,
+
     /// Largest request body accepted on any endpoint, as received
     /// (still compressed for remote write). Larger requests get 413.
     #[arg(long, default_value_t = DEFAULT_MAX_REQUEST_BODY_BYTES)]
@@ -63,6 +94,11 @@ struct Args {
     /// Larger requests get 413.
     #[arg(long, default_value_t = DEFAULT_MAX_DECOMPRESSED_BODY_BYTES)]
     max_decompressed_body_bytes: NonZeroUsize,
+
+    /// Queries that may wait for a query thread; more are refused with 503.
+    /// Use 0 to refuse any query that finds every thread busy.
+    #[arg(long, default_value_t = DEFAULT_MAX_QUEUED_QUERIES)]
+    max_queued_queries: usize,
 
     /// Size at which the active WAL segment is closed and a new one started.
     #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_SEGMENT_MAX_BYTES)]
@@ -152,19 +188,44 @@ impl Args {
     fn db_config(&self) -> Result<DbConfig, Box<dyn std::error::Error>> {
         let db_config = DbConfig::builder(&self.data_dir)
             .wal_config(self.wal_config()?)
-            .max_buffer_samples(self.max_buffer_samples)
+            .buffer_flush_threshold_samples(self.buffer_flush_threshold_samples)
             .durability(self.durability)
+            .segment_flush_interval(self.segment_flush_interval.into())
+            .max_buffer_samples(self.max_buffer_samples)
             .build()?;
         Ok(db_config)
     }
 
     fn api_config(&self) -> ApiConfig {
-        let query_lookback_ms =
-            u64::try_from(self.query_lookback.as_millis()).expect("checked by parse_whole_millis");
         ApiConfig::builder()
-            .query_lookback_ms(query_lookback_ms)
             .max_request_body_bytes(self.max_request_body_bytes)
             .max_decompressed_body_bytes(self.max_decompressed_body_bytes)
+            .build()
+    }
+
+    fn query_config(&self) -> QueryConfig {
+        let query_lookback_ms =
+            u64::try_from(self.query_lookback.as_millis()).expect("checked by parse_whole_millis");
+
+        let mut query_config_builder = QueryConfig::builder()
+            .max_queued_queries(self.max_queued_queries)
+            .query_queue_timeout(self.query_queue_timeout.into())
+            .query_timeout(self.query_timeout.into())
+            .max_query_samples(self.max_query_samples)
+            .query_lookback_ms(query_lookback_ms);
+
+        if let Some(query_threads) = self.query_threads {
+            query_config_builder = query_config_builder.query_threads(query_threads);
+        }
+
+        query_config_builder.build()
+    }
+
+    fn server_config(&self) -> ServerConfig {
+        ServerConfig::builder(&self.listen)
+            .api_config(self.api_config())
+            .query_config(self.query_config())
+            .engine_metrics_interval(self.engine_metrics_interval.into())
             .build()
     }
 }
@@ -174,24 +235,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
 
-    let db = Arc::new(Db::open(args.db_config()?)?);
-    let app = router(Arc::clone(&db), args.api_config());
-
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
-    tracing::info!("listening on {}", listener.local_addr()?);
-    let (stop_metrics, shutdown_metrics) = tokio::sync::oneshot::channel();
-    let sampler = tokio::spawn(run_engine_metrics(
-        Arc::clone(&db),
-        args.engine_metrics_interval.into(),
-        shutdown_metrics,
-    ));
-    let served = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
-    let _ = stop_metrics.send(());
-    sampler.await?;
-    served?;
-    db.shutdown()?;
+    let server_runtime = ServerRuntime::start(args.db_config()?, args.server_config()).await?;
+    server_runtime.run_until_shutdown(shutdown_signal()).await?;
     Ok(())
 }
 
