@@ -1,8 +1,9 @@
-use super::error::WalError;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use super::super::error::WalError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentInfo {

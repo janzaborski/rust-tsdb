@@ -1,11 +1,16 @@
-use super::codec;
-use super::error::{Corruption, WalError};
-use super::record::{MAX_RECORD_BYTES, RecordHeader, RecordKind, record_crc};
-use super::replay::{ReplaySink, ResolveStats, Resolver};
-use super::segment;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read};
 use std::path::Path;
+
+use super::super::{
+    error::{Corruption, WalError},
+    format::{
+        codec,
+        record::{MAX_RECORD_BYTES, RecordHeader, RecordKind, record_crc},
+        segment,
+    },
+};
+use super::resolver::{ReplaySink, ResolveStats, Resolver};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -60,9 +65,9 @@ pub(crate) fn replay(dir: &Path, sink: &mut impl ReplaySink) -> Result<RecoveryR
     Ok(report)
 }
 
-pub(crate) type ReadResult = Result<Option<(RecordKind, Vec<u8>)>, Corruption>;
+type ReadResult = Result<Option<(RecordKind, Vec<u8>)>, Corruption>;
 
-pub(crate) fn read_record(r: &mut impl Read) -> io::Result<ReadResult> {
+fn read_record(r: &mut impl Read) -> io::Result<ReadResult> {
     let mut hdr = [0u8; RecordHeader::ENCODED_LEN];
 
     match read_full(r, &mut hdr)? {

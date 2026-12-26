@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread::Thread;
+
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -38,7 +39,7 @@ impl std::str::FromStr for Durability {
 /// The published `written` LSN, a count for group
 /// commit and the flusher's handle to wake it.
 #[derive(Default)]
-pub struct Progress {
+pub(crate) struct Progress {
     written: watch::Sender<Lsn>,
     waiters: AtomicUsize,
     flusher: OnceLock<Thread>,
@@ -69,33 +70,33 @@ impl Drop for WaiterGuard<'_> {
 }
 
 impl Progress {
-    pub fn set_flusher(&self, flusher: Thread) {
+    pub(super) fn set_flusher(&self, flusher: Thread) {
         let _ = self.flusher.set(flusher);
     }
 
-    pub fn written(&self) -> Lsn {
+    pub(super) fn written(&self) -> Lsn {
         *self.written.borrow()
     }
 
-    pub fn has_waiters(&self) -> bool {
+    pub(super) fn has_waiters(&self) -> bool {
         self.waiter_count() > 0
     }
 
-    pub fn waiter_count(&self) -> usize {
+    pub(super) fn waiter_count(&self) -> usize {
         self.waiters.load(Relaxed)
     }
 
-    pub fn unpark_flusher(&self) {
+    pub(crate) fn unpark_flusher(&self) {
         if let Some(t) = self.flusher.get() {
             t.unpark();
         }
     }
 
-    pub fn publish_written(&self, lsn: Lsn) {
+    pub(super) fn publish_written(&self, lsn: Lsn) {
         self.written.send_if_modified(|w| advance(w, lsn));
     }
 
-    pub async fn wait(&self, lsn: Lsn, level: Durability) {
+    pub(super) async fn wait(&self, lsn: Lsn, level: Durability) {
         if level == Durability::None || self.written() >= lsn {
             return;
         }
