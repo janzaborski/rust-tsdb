@@ -1,20 +1,11 @@
-use super::buffer::Taken;
-use super::lsn::Lsn;
-use super::segment::ActiveSegment;
-use super::{Shared, WalConfig};
-use crate::engine::metrics::Metric;
 use std::io;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 
-/// The WAL threads: the flusher writes the buffer to the active segment,
-/// rotates and serves cuts, the syncer fdatasyncs it every `sync_interval`.
-pub(crate) struct Threads {
-    flusher: Option<JoinHandle<()>>,
-    syncer: Option<JoinHandle<()>>,
-}
+use super::super::{Shared, config::WalConfig, format::segment::ActiveSegment};
+use super::{buffer::Taken, durability::Lsn, fatal, sync};
+use crate::engine::metrics::Metric;
 
 /// Hands the id of the segment closed at a cut back to `Wal::wait_cut`.
 #[derive(Default)]
@@ -37,48 +28,31 @@ impl Cut {
     }
 }
 
-impl Threads {
-    pub(crate) fn spawn(
+pub(super) struct WalFileWriter {
+    handle: Option<JoinHandle<()>>,
+}
+
+impl WalFileWriter {
+    pub(super) fn spawn(
         shared: &Arc<Shared>,
         segment: ActiveSegment,
         cfg: &WalConfig,
-    ) -> io::Result<Threads> {
-        let syncer = {
-            let (shared, cfg) = (Arc::clone(shared), cfg.clone());
-            thread::Builder::new()
-                .name("wal-sync".into())
-                .spawn(move || Self::sync_loop(&shared, &cfg))?
-        };
-
-        let flusher = {
+    ) -> io::Result<Self> {
+        let writer = {
             let (shared, cfg) = (Arc::clone(shared), cfg.clone());
             thread::Builder::new()
                 .name("wal-flush".into())
-                .spawn(move || Self::flush_loop(&shared, segment, &cfg))?
+                .spawn(move || Self::write_loop(&shared, segment, &cfg))?
         };
 
-        shared.progress.set_flusher(flusher.thread().clone());
+        shared.progress.set_flusher(writer.thread().clone());
 
-        Ok(Threads {
-            flusher: Some(flusher),
-            syncer: Some(syncer),
+        Ok(Self {
+            handle: Some(writer),
         })
     }
 
-    pub(crate) fn join(&mut self) -> io::Result<()> {
-        for h in [self.flusher.take(), self.syncer.take()]
-            .into_iter()
-            .flatten()
-        {
-            h.thread().unpark();
-            h.join()
-                .map_err(|_| io::Error::other("wal thread panicked"))?;
-        }
-
-        Ok(())
-    }
-
-    fn flush_loop(shared: &Shared, mut seg: ActiveSegment, cfg: &WalConfig) {
+    fn write_loop(shared: &Shared, mut seg: ActiveSegment, cfg: &WalConfig) {
         let progress = &shared.progress;
         let group_commit = cfg.group_commit;
         let buffer_capacity = cfg.buffer_capacity.get();
@@ -123,25 +97,8 @@ impl Threads {
         sync(shared, "final fdatasync", || seg.sync());
     }
 
-    fn sync_loop(shared: &Shared, cfg: &WalConfig) {
-        let mut last = Lsn(0);
-        let mut deadline = Instant::now() + cfg.sync_interval;
-
-        while !shared.buffer.is_closed() {
-            thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
-
-            if Instant::now() < deadline {
-                continue;
-            }
-            deadline = Instant::now() + cfg.sync_interval;
-
-            let w = shared.progress.written();
-            if w > last {
-                let file = Arc::clone(&shared.sync_file.lock().unwrap());
-                sync(shared, "fdatasync", || file.sync_data());
-                last = w;
-            }
-        }
+    pub(super) fn take(&mut self) -> Option<JoinHandle<()>> {
+        self.handle.take()
     }
 }
 
@@ -177,21 +134,9 @@ fn rotate(seg: &mut ActiveSegment, shared: &Shared, cfg: &WalConfig) -> u64 {
         .unwrap_or_else(|e| fatal("segment creation", &e));
 
     *shared.sync_file.lock().unwrap() = seg.file();
-    shared.active_segment.store(closed + 1, Relaxed);
+    shared.active_segment.store(closed + 1, Ordering::Relaxed);
     shared.metrics.set(Metric::WalActiveBytes, 0);
     shared.metrics.add(Metric::WalRotations, 1);
 
     closed
-}
-
-fn sync(shared: &Shared, operation: &str, sync_file: impl FnOnce() -> io::Result<()>) {
-    let started = Instant::now();
-    sync_file().unwrap_or_else(|error| fatal(operation, &error));
-    shared.metrics.time(Metric::WalSyncTime, started.elapsed());
-    shared.metrics.add(Metric::WalSyncs, 1);
-}
-
-fn fatal(what: &str, e: &io::Error) -> ! {
-    eprintln!("wal: {what} failed: {e}; aborting (recovery will replay the log)");
-    std::process::abort();
 }

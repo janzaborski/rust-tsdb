@@ -1,7 +1,8 @@
-use super::error::AppendError;
-use super::lsn::Lsn;
 use std::mem;
 use std::sync::Mutex;
+
+use super::super::error::AppendError;
+use super::durability::Lsn;
 
 /// Records waiting to be written. Writers encode outside the lock and only
 /// copy in under it, the flusher swaps the whole Vec out.
@@ -17,18 +18,18 @@ struct Inner {
     cut_at: Option<u64>,
 }
 
-pub(crate) struct Appended {
-    pub lsn: Lsn,
-    pub crossed_threshold: bool,
+pub(super) struct Appended {
+    pub(super) lsn: Lsn,
+    pub(super) crossed_threshold: bool,
 }
 
-pub(crate) struct Taken {
-    pub end: Lsn,
-    pub cut: bool,
+pub(super) struct Taken {
+    pub(super) end: Lsn,
+    pub(super) cut: bool,
 }
 
 impl WalBuffer {
-    pub fn new(capacity: usize, flush_threshold: usize) -> Self {
+    pub(crate) fn new(capacity: usize, flush_threshold: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 buf: Vec::with_capacity(capacity),
@@ -40,7 +41,7 @@ impl WalBuffer {
         }
     }
 
-    pub fn append(&self, record: &[u8]) -> Result<Appended, AppendError> {
+    pub(super) fn append(&self, record: &[u8]) -> Result<Appended, AppendError> {
         let mut g = self.inner.lock().unwrap();
 
         if g.closed {
@@ -57,7 +58,7 @@ impl WalBuffer {
         })
     }
 
-    pub fn take(&self, spare: &mut Vec<u8>) -> Option<Taken> {
+    pub(super) fn take(&self, spare: &mut Vec<u8>) -> Option<Taken> {
         let mut g = self.inner.lock().unwrap();
 
         let Some(cut_at) = g.cut_at.take() else {
@@ -87,28 +88,28 @@ impl WalBuffer {
         })
     }
 
-    pub fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.inner.lock().unwrap().buf.len()
     }
 
-    pub fn metric_progress(&self) -> (usize, u64) {
+    pub(super) fn metric_progress(&self) -> (usize, u64) {
         let guard = self.inner.lock().unwrap();
         (guard.buf.len(), guard.end)
     }
 
-    pub fn end(&self) -> Lsn {
+    pub(super) fn end(&self) -> Lsn {
         Lsn(self.inner.lock().unwrap().end)
     }
 
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         self.inner.lock().unwrap().closed = true;
     }
 
-    pub fn is_closed(&self) -> bool {
+    pub(super) fn is_closed(&self) -> bool {
         self.inner.lock().unwrap().closed
     }
 
-    pub fn mark_cut(&self) -> Lsn {
+    pub(crate) fn mark_cut(&self) -> Lsn {
         let mut g = self.inner.lock().unwrap();
 
         g.cut_at = Some(g.end);

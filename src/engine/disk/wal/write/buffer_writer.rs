@@ -1,11 +1,16 @@
-use super::Shared;
-use super::codec::{LabelSetEncoding, RecordEncoder};
-use super::error::AppendError;
-use super::lsn::{Durability, Lsn};
-use super::record::MAX_RECORD_BYTES;
-use crate::model::{LabelSet, Sample, SeriesId};
 use std::cell::RefCell;
 use std::sync::Arc;
+
+use super::super::{
+    Shared,
+    error::AppendError,
+    format::{
+        codec::{LabelSetEncoding, RecordEncoder},
+        record::MAX_RECORD_BYTES,
+    },
+};
+use super::durability::{Durability, Lsn};
+use crate::model::{LabelSet, Sample, SeriesId};
 
 const SCRATCH_KEEP: usize = 1 << 20;
 

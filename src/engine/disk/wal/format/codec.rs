@@ -1,4 +1,4 @@
-use super::error::CodecError;
+use super::super::error::CodecError;
 use super::record::{RecordHeader, RecordKind, SamplesEntry, SeriesEntry, WalRecord};
 use crate::model::{LabelOffset, LabelSet, Sample, SeriesId};
 

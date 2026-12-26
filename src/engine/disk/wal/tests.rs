@@ -1,8 +1,12 @@
-use super::*;
-use crate::model::{LabelSet, Sample, SeriesId};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+
+use super::format::{record, segment};
+use super::*;
+use crate::model::{LabelSet, Sample, SeriesId};
 
 fn labels(v: &str) -> LabelSet {
     LabelSet::from_sorted_pairs(&[("s", v)]).unwrap()
