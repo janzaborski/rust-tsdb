@@ -1,7 +1,15 @@
 use thiserror::Error;
 
+use crate::engine::disk::wal::format::segment::WalSegmentId;
+
 #[derive(Error, Debug)]
 pub enum Corruption {
+    #[error("invalid segment header")]
+    InvalidHeader,
+
+    #[error("unsupported WAL segment version: {0}")]
+    UnsupportedVersion(u16),
+
     #[error("record cut short")]
     Truncated,
 
@@ -30,17 +38,29 @@ pub enum CodecError {
     InvalidLabels,
 }
 
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointError {
+    #[error("unexpected length: expected {expected} bytes, got {actual}")]
+    InvalidLength { expected: usize, actual: usize },
+
+    #[error("checksum mismatch")]
+    ChecksumMismatch,
+}
+
 #[derive(Error, Debug)]
 pub enum WalError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
-    #[error("corrupt record in segment {segment_id} at offset {offset}: {reason}")]
+    #[error("corrupt WAL segment {segment_id} at offset {offset}: {reason}")]
     Corrupt {
-        segment_id: u64,
+        segment_id: WalSegmentId,
         offset: u64,
         reason: Corruption,
     },
+
+    #[error("corrupt WAL checkpoint: {0}")]
+    CorruptCheckpoint(#[from] CheckpointError),
 
     #[error("invalid WAL config: {0}")]
     Config(String),

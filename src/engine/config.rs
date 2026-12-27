@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::engine::DbError;
-use crate::engine::disk::wal::{Durability, config::WalConfig};
+use crate::engine::disk::wal::{Durability, WalConfig};
 
 pub const DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES: NonZeroUsize =
     NonZeroUsize::new(100_000).unwrap();

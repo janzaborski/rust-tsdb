@@ -1,5 +1,8 @@
 use std::mem;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+
+use crate::engine::disk::wal::WalConfig;
+use crate::engine::disk::wal::write::durability::Progress;
 
 use super::super::error::AppendError;
 use super::durability::Lsn;
@@ -9,110 +12,95 @@ use super::durability::Lsn;
 pub(crate) struct WalBuffer {
     inner: Mutex<Inner>,
     flush_threshold: usize,
+    wake: Condvar,
 }
 
 struct Inner {
-    buf: Vec<u8>,
-    end: u64,
+    buffer: Vec<u8>,
+    end_lsn: Lsn,
     closed: bool,
-    cut_at: Option<u64>,
+    prune_target: Option<Lsn>,
 }
 
-pub(super) struct Appended {
-    pub(super) lsn: Lsn,
-    pub(super) crossed_threshold: bool,
-}
-
-pub(super) struct Taken {
-    pub(super) end: Lsn,
-    pub(super) cut: bool,
+pub(super) enum FlushWork {
+    Write { end_lsn: Lsn },
+    Prune(Lsn),
+    Closed,
 }
 
 impl WalBuffer {
-    pub(crate) fn new(capacity: usize, flush_threshold: usize) -> Self {
+    pub(crate) fn new(capacity: usize, flush_threshold: usize, start_lsn: Lsn) -> Self {
         Self {
             inner: Mutex::new(Inner {
-                buf: Vec::with_capacity(capacity),
-                end: 0,
+                buffer: Vec::with_capacity(capacity),
+                end_lsn: start_lsn,
                 closed: false,
-                cut_at: None,
+                prune_target: None,
             }),
+            wake: Condvar::new(),
             flush_threshold,
         }
     }
 
-    pub(super) fn append(&self, record: &[u8]) -> Result<Appended, AppendError> {
-        let mut g = self.inner.lock().unwrap();
+    pub(super) fn append(&self, record: &[u8]) -> Result<Lsn, AppendError> {
+        let mut inner = self.inner.lock().unwrap();
 
-        if g.closed {
+        if inner.closed {
             return Err(AppendError::Closed);
         }
 
-        let before = g.buf.len();
-        g.buf.extend_from_slice(record);
-        g.end += record.len() as u64;
+        let before = inner.buffer.len();
+        inner.buffer.extend_from_slice(record);
+        inner.end_lsn.0 += record.len() as u64;
 
-        Ok(Appended {
-            lsn: Lsn(g.end),
-            crossed_threshold: before < self.flush_threshold && g.buf.len() >= self.flush_threshold,
-        })
-    }
-
-    pub(super) fn take(&self, spare: &mut Vec<u8>) -> Option<Taken> {
-        let mut g = self.inner.lock().unwrap();
-
-        let Some(cut_at) = g.cut_at.take() else {
-            if g.buf.is_empty() {
-                return None;
-            }
-            mem::swap(&mut g.buf, spare);
-            return Some(Taken {
-                end: Lsn(g.end),
-                cut: false,
-            });
-        };
-
-        let len = g.buf.len();
-        let offset = (cut_at - (g.end - len as u64)) as usize;
-
-        if offset == len {
-            mem::swap(&mut g.buf, spare);
-        } else {
-            spare.extend_from_slice(&g.buf[..offset]);
-            g.buf.drain(..offset);
+        if before == 0
+            || before < self.flush_threshold && inner.buffer.len() >= self.flush_threshold
+        {
+            self.wake.notify_one();
         }
 
-        Some(Taken {
-            end: Lsn(cut_at),
-            cut: true,
-        })
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.inner.lock().unwrap().buf.len()
+        Ok(inner.end_lsn)
     }
 
     pub(super) fn metric_progress(&self) -> (usize, u64) {
-        let guard = self.inner.lock().unwrap();
-        (guard.buf.len(), guard.end)
+        let inner = self.inner.lock().unwrap();
+        (inner.buffer.len(), inner.end_lsn.0)
     }
 
-    pub(super) fn end(&self) -> Lsn {
-        Lsn(self.inner.lock().unwrap().end)
+    pub(super) fn end_lsn(&self) -> Lsn {
+        self.inner.lock().unwrap().end_lsn
     }
 
     pub(crate) fn close(&self) {
         self.inner.lock().unwrap().closed = true;
+        self.wake.notify_all();
     }
 
-    pub(super) fn is_closed(&self) -> bool {
-        self.inner.lock().unwrap().closed
+    pub(super) fn check_open_end_lsn(&self) -> Result<Lsn, AppendError> {
+        let inner = self.inner.lock().unwrap();
+        if inner.closed {
+            Err(AppendError::Closed)
+        } else {
+            Ok(inner.end_lsn)
+        }
     }
 
-    pub(crate) fn mark_cut(&self) -> Lsn {
-        let mut g = self.inner.lock().unwrap();
+    pub(crate) fn request_prune(&self, target: Lsn) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.prune_target = Some(inner.prune_target.map_or(target, |t| t.max(target)));
+        self.wake.notify_one();
+    }
 
-        g.cut_at = Some(g.end);
-        Lsn(g.end)
+    pub(crate) fn notify_waiter(&self) {
+        drop(self.inner.lock().unwrap());
+        self.wake.notify_one();
+    }
+
+    pub(super) fn take_work(
+        &self,
+        spare: &mut Vec<u8>,
+        progress: &Progress,
+        cfg: &WalConfig,
+    ) -> FlushWork {
     }
 }

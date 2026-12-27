@@ -4,10 +4,7 @@ use std::sync::Arc;
 use super::super::{
     Shared,
     error::AppendError,
-    format::{
-        codec::{LabelSetEncoding, RecordEncoder},
-        record::MAX_RECORD_BYTES,
-    },
+    format::{codec::RecordEncoder, record::MAX_RECORD_BYTES},
 };
 use super::durability::{Durability, Lsn};
 use crate::model::{LabelSet, Sample, SeriesId};
@@ -31,10 +28,9 @@ impl WalWriter {
         Self { shared }
     }
 
-    pub fn append<'a, 'b, L, S, M>(&self, series: S, samples: M) -> Result<Lsn, AppendError>
+    pub fn append<'a, 'b, S, M>(&self, series: S, samples: M) -> Result<Lsn, AppendError>
     where
-        L: LabelSetEncoding + 'a,
-        S: IntoIterator<Item = (SeriesId, &'a L)>,
+        S: IntoIterator<Item = (SeriesId, &'a LabelSet)>,
         M: IntoIterator<Item = (SeriesId, &'b [Sample])>,
     {
         self.append_with(|enc| {
