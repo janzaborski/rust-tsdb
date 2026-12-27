@@ -8,7 +8,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::{Shared, config::WalConfig, format::segment::ActiveSegment};
+use super::{Shared, config::WalConfig, format::segment::ActiveWalSegment};
 use crate::engine::metrics::Metric;
 use file_syncer::WalFileSyncer;
 use file_writer::WalFileWriter;
@@ -46,7 +46,7 @@ impl WalWorkers {
 
     pub(super) fn spawn(
         shared: &Arc<Shared>,
-        segment: ActiveSegment,
+        segment: ActiveWalSegment,
         cfg: &WalConfig,
     ) -> io::Result<Self> {
         Ok(Self {

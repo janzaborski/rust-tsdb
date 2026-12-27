@@ -3,7 +3,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use super::super::{Shared, config::WalConfig, format::segment::ActiveSegment};
+use super::super::{
+    Shared, config::WalConfig, format::segment::ActiveWalSegment, format::segment::WalSegmentId,
+};
 use super::{buffer::Taken, durability::Lsn, fatal, sync};
 use crate::engine::metrics::Metric;
 
@@ -125,16 +127,18 @@ fn write_batch(
     }
 }
 
-fn rotate(seg: &mut ActiveSegment, shared: &Shared, cfg: &WalConfig) -> u64 {
+fn rotate(seg: &mut ActiveWalSegment, shared: &Shared, cfg: &WalConfig) -> WalSegmentId {
     let closed = seg.info.id;
 
     sync(shared, "fdatasync on rotation", || seg.sync());
 
-    *seg = ActiveSegment::create(&cfg.dir, closed + 1)
+    *seg = ActiveWalSegment::create(&cfg.dir, closed.next())
         .unwrap_or_else(|e| fatal("segment creation", &e));
 
     *shared.sync_file.lock().unwrap() = seg.file();
-    shared.active_segment.store(closed + 1, Ordering::Relaxed);
+    shared
+        .active_segment
+        .store(closed.next().0, Ordering::Relaxed);
     shared.metrics.set(Metric::WalActiveBytes, 0);
     shared.metrics.add(Metric::WalRotations, 1);
 

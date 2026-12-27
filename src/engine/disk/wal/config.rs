@@ -4,17 +4,17 @@ use std::time::Duration;
 
 use super::error::WalError;
 
-pub const DEFAULT_SEGMENT_MAX_BYTES: NonZeroU64 = NonZeroU64::new(128 << 20).unwrap();
-pub const DEFAULT_FLUSH_THRESHOLD: NonZeroUsize = NonZeroUsize::new(4 << 20).unwrap();
-pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
-pub const DEFAULT_BUFFER_CAPACITY: NonZeroUsize = NonZeroUsize::new(8 << 20).unwrap();
-pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(1);
-pub const DEFAULT_USE_WRITEBACK: bool = true;
-pub const DEFAULT_GROUP_COMMIT_BYTES: NonZeroUsize = NonZeroUsize::new(256 << 10).unwrap();
-pub const DEFAULT_GROUP_COMMIT_DELAY: Duration = Duration::from_micros(200);
-pub const DEFAULT_GROUP_COMMIT: Option<GroupCommit> = Some(GroupCommit {
-    delay: DEFAULT_GROUP_COMMIT_DELAY,
-    bytes: DEFAULT_GROUP_COMMIT_BYTES,
+pub const DEFAULT_WAL_SEGMENT_MAX_BYTES: NonZeroU64 = NonZeroU64::new(128 << 20).unwrap();
+pub const DEFAULT_WAL_FLUSH_THRESHOLD: NonZeroUsize = NonZeroUsize::new(4 << 20).unwrap();
+pub const DEFAULT_WAL_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+pub const DEFAULT_WAL_BUFFER_CAPACITY: NonZeroUsize = NonZeroUsize::new(8 << 20).unwrap();
+pub const DEFAULT_WAL_SYNC_INTERVAL: Duration = Duration::from_secs(1);
+pub const DEFAULT_WAL_USE_WRITEBACK: bool = true;
+pub const DEFAULT_WAL_GROUP_COMMIT_BYTES: NonZeroUsize = NonZeroUsize::new(256 << 10).unwrap();
+pub const DEFAULT_WAL_GROUP_COMMIT_DELAY: Duration = Duration::from_micros(200);
+pub const DEFAULT_WAL_GROUP_COMMIT: Option<GroupCommit> = Some(GroupCommit {
+    delay: DEFAULT_WAL_GROUP_COMMIT_DELAY,
+    bytes: DEFAULT_WAL_GROUP_COMMIT_BYTES,
 });
 
 #[derive(Clone, Copy, Debug)]
@@ -48,13 +48,13 @@ impl WalConfig {
     pub fn builder(dir: impl Into<PathBuf>) -> WalConfigBuilder {
         WalConfigBuilder(Self {
             dir: dir.into(),
-            segment_max_bytes: DEFAULT_SEGMENT_MAX_BYTES,
-            flush_interval: DEFAULT_FLUSH_INTERVAL,
-            flush_threshold: DEFAULT_FLUSH_THRESHOLD,
-            buffer_capacity: DEFAULT_BUFFER_CAPACITY,
-            sync_interval: DEFAULT_SYNC_INTERVAL,
-            use_writeback: DEFAULT_USE_WRITEBACK,
-            group_commit: DEFAULT_GROUP_COMMIT,
+            segment_max_bytes: DEFAULT_WAL_SEGMENT_MAX_BYTES,
+            flush_interval: DEFAULT_WAL_FLUSH_INTERVAL,
+            flush_threshold: DEFAULT_WAL_FLUSH_THRESHOLD,
+            buffer_capacity: DEFAULT_WAL_BUFFER_CAPACITY,
+            sync_interval: DEFAULT_WAL_SYNC_INTERVAL,
+            use_writeback: DEFAULT_WAL_USE_WRITEBACK,
+            group_commit: DEFAULT_WAL_GROUP_COMMIT,
         })
     }
 
@@ -64,64 +64,64 @@ impl WalConfig {
 }
 
 impl WalConfigBuilder {
-    pub fn segment_max_bytes(mut self, v: NonZeroU64) -> Self {
-        self.0.segment_max_bytes = v;
+    pub fn segment_max_bytes(mut self, bytes: NonZeroU64) -> Self {
+        self.0.segment_max_bytes = bytes;
         self
     }
 
-    pub fn flush_interval(mut self, v: Duration) -> Self {
-        self.0.flush_interval = v;
+    pub fn flush_interval(mut self, interval: Duration) -> Self {
+        self.0.flush_interval = interval;
         self
     }
 
-    pub fn flush_threshold(mut self, v: NonZeroUsize) -> Self {
-        self.0.flush_threshold = v;
+    pub fn flush_threshold(mut self, bytes: NonZeroUsize) -> Self {
+        self.0.flush_threshold = bytes;
         self
     }
 
-    pub fn buffer_capacity(mut self, v: NonZeroUsize) -> Self {
-        self.0.buffer_capacity = v;
+    pub fn buffer_capacity(mut self, bytes: NonZeroUsize) -> Self {
+        self.0.buffer_capacity = bytes;
         self
     }
 
-    pub fn sync_interval(mut self, v: Duration) -> Self {
-        self.0.sync_interval = v;
+    pub fn sync_interval(mut self, interval: Duration) -> Self {
+        self.0.sync_interval = interval;
         self
     }
 
-    pub fn use_writeback(mut self, v: bool) -> Self {
-        self.0.use_writeback = v;
+    pub fn use_writeback(mut self, enabled: bool) -> Self {
+        self.0.use_writeback = enabled;
         self
     }
 
-    pub fn group_commit_delay(mut self, v: Duration) -> Self {
+    pub fn group_commit_delay(mut self, delay: Duration) -> Self {
         if let Some(gc) = &mut self.0.group_commit {
-            gc.delay = v;
+            gc.delay = delay;
         } else {
             self.0.group_commit = Some(GroupCommit {
-                delay: v,
-                bytes: DEFAULT_GROUP_COMMIT_BYTES,
+                delay,
+                bytes: DEFAULT_WAL_GROUP_COMMIT_BYTES,
             });
         }
 
         self
     }
 
-    pub fn group_commit_bytes(mut self, v: NonZeroUsize) -> Self {
+    pub fn group_commit_bytes(mut self, bytes: NonZeroUsize) -> Self {
         if let Some(gc) = &mut self.0.group_commit {
-            gc.bytes = v;
+            gc.bytes = bytes;
         } else {
             self.0.group_commit = Some(GroupCommit {
-                delay: DEFAULT_GROUP_COMMIT_DELAY,
-                bytes: v,
+                delay: DEFAULT_WAL_GROUP_COMMIT_DELAY,
+                bytes,
             });
         }
 
         self
     }
 
-    pub fn group_commit(mut self, v: Option<GroupCommit>) -> Self {
-        self.0.group_commit = v;
+    pub fn group_commit(mut self, group_commit: Option<GroupCommit>) -> Self {
+        self.0.group_commit = group_commit;
         self
     }
 

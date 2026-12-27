@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use clap::Parser;
 use tsdb::engine::disk::wal::{
-    DEFAULT_BUFFER_CAPACITY, DEFAULT_FLUSH_INTERVAL, DEFAULT_FLUSH_THRESHOLD,
-    DEFAULT_GROUP_COMMIT_BYTES, DEFAULT_GROUP_COMMIT_DELAY, DEFAULT_SEGMENT_MAX_BYTES,
-    DEFAULT_SYNC_INTERVAL, DEFAULT_USE_WRITEBACK, Durability, GroupCommit, WalConfig,
+    DEFAULT_WAL_BUFFER_CAPACITY, DEFAULT_WAL_FLUSH_INTERVAL, DEFAULT_WAL_FLUSH_THRESHOLD,
+    DEFAULT_WAL_GROUP_COMMIT_BYTES, DEFAULT_WAL_GROUP_COMMIT_DELAY, DEFAULT_WAL_SEGMENT_MAX_BYTES,
+    DEFAULT_WAL_SYNC_INTERVAL, DEFAULT_WAL_USE_WRITEBACK, Durability, GroupCommit, WalConfig,
 };
 use tsdb::{
     ApiConfig, DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES, DEFAULT_DURABILITY,
@@ -101,7 +101,7 @@ struct Args {
     max_queued_queries: usize,
 
     /// Size at which the active WAL segment is closed and a new one started.
-    #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_SEGMENT_MAX_BYTES)]
+    #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_WAL_SEGMENT_MAX_BYTES)]
     wal_segment_max_bytes: NonZeroU64,
 
     /// Longest time buffered WAL records wait before they are written.
@@ -109,16 +109,16 @@ struct Args {
         long,
         help_heading = "WAL",
         value_parser = parse_nonzero_duration,
-        default_value_t = humantime::Duration::from(DEFAULT_FLUSH_INTERVAL)
+        default_value_t = humantime::Duration::from(DEFAULT_WAL_FLUSH_INTERVAL)
     )]
     wal_flush_interval: humantime::Duration,
 
     /// Buffered WAL bytes that trigger an immediate write.
-    #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_FLUSH_THRESHOLD)]
+    #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_WAL_FLUSH_THRESHOLD)]
     wal_flush_threshold_bytes: NonZeroUsize,
 
     /// Initial capacity of the WAL buffers.
-    #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_BUFFER_CAPACITY)]
+    #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_WAL_BUFFER_CAPACITY)]
     wal_buffer_capacity_bytes: NonZeroUsize,
 
     /// Interval between fdatasync calls on the active WAL segment.
@@ -126,7 +126,7 @@ struct Args {
         long,
         help_heading = "WAL",
         value_parser = parse_nonzero_duration,
-        default_value_t = humantime::Duration::from(DEFAULT_SYNC_INTERVAL)
+        default_value_t = humantime::Duration::from(DEFAULT_WAL_SYNC_INTERVAL)
     )]
     wal_sync_interval: humantime::Duration,
 
@@ -135,7 +135,7 @@ struct Args {
         long,
         help_heading = "WAL",
         action = clap::ArgAction::Set,
-        default_value_t = DEFAULT_USE_WRITEBACK
+        default_value_t = DEFAULT_WAL_USE_WRITEBACK
     )]
     wal_use_writeback: bool,
 
@@ -144,12 +144,12 @@ struct Args {
         long,
         help_heading = "WAL",
         value_parser = parse_nonzero_duration,
-        default_value_t = humantime::Duration::from(DEFAULT_GROUP_COMMIT_DELAY)
+        default_value_t = humantime::Duration::from(DEFAULT_WAL_GROUP_COMMIT_DELAY)
     )]
     wal_group_commit_delay: humantime::Duration,
 
     /// Buffered WAL bytes above which a write stops waiting for others.
-    #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_GROUP_COMMIT_BYTES)]
+    #[arg(long, help_heading = "WAL", default_value_t = DEFAULT_WAL_GROUP_COMMIT_BYTES)]
     wal_group_commit_bytes: NonZeroUsize,
 
     /// Disable group commit: write each record without waiting for others.

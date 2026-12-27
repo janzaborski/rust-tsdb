@@ -8,13 +8,14 @@ mod write;
 mod tests;
 
 pub use config::{
-    DEFAULT_BUFFER_CAPACITY, DEFAULT_FLUSH_INTERVAL, DEFAULT_FLUSH_THRESHOLD, DEFAULT_GROUP_COMMIT,
-    DEFAULT_GROUP_COMMIT_BYTES, DEFAULT_GROUP_COMMIT_DELAY, DEFAULT_SEGMENT_MAX_BYTES,
-    DEFAULT_SYNC_INTERVAL, DEFAULT_USE_WRITEBACK, GroupCommit, WalConfig, WalConfigBuilder,
+    DEFAULT_WAL_BUFFER_CAPACITY, DEFAULT_WAL_FLUSH_INTERVAL, DEFAULT_WAL_FLUSH_THRESHOLD,
+    DEFAULT_WAL_GROUP_COMMIT, DEFAULT_WAL_GROUP_COMMIT_BYTES, DEFAULT_WAL_GROUP_COMMIT_DELAY,
+    DEFAULT_WAL_SEGMENT_MAX_BYTES, DEFAULT_WAL_SYNC_INTERVAL, DEFAULT_WAL_USE_WRITEBACK,
+    GroupCommit, WalConfig, WalConfigBuilder,
 };
-pub use error::{AppendError, CodecError, Corruption, WalError};
-pub use format::codec::LabelSetEncoding;
+pub use error::{AppendError, CheckpointError, CodecError, Corruption, WalError};
 pub use format::record::{RecordKind, SamplesEntry, SeriesEntry, WalRecord};
+pub use format::segment::WalSegmentId;
 pub use replay::reader::RecoveryReport;
 pub use replay::resolver::{ReplaySink, ResolveStats};
 pub use write::buffer_writer::WalWriter;
@@ -27,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::engine::metrics::{EngineMetrics, Metric};
-use format::segment::{self, ActiveSegment};
+use format::segment::{self, ActiveWalSegment};
 use replay::reader;
 use write::{WalWorkers, buffer::WalBuffer, durability::Progress, file_writer::Cut};
 
@@ -75,14 +76,18 @@ impl Wal {
         );
         metrics.set(Metric::ReplayUnknown, recovery.series.unknown_series);
         metrics.set(Metric::ReplayDropped, recovery.series.dropped_samples);
-        let segment =
-            ActiveSegment::create(&config.dir, recovery.last_segment.map_or(1, |id| id + 1))?;
+        let segment = ActiveWalSegment::create(
+            &config.dir,
+            recovery
+                .last_segment_id
+                .map_or(WalSegmentId::FIRST, |id| id.next()),
+        )?;
 
         let shared = Arc::new(Shared {
             buffer: WalBuffer::new(config.buffer_capacity.get(), config.flush_threshold.get()),
             progress: Progress::default(),
             sync_file: Mutex::new(segment.file()),
-            active_segment: AtomicU64::new(segment.info.id),
+            active_segment: AtomicU64::new(segment.info.id.0),
             cut: Cut::default(),
             metrics,
         });
@@ -116,8 +121,10 @@ impl Wal {
         self.wait_cut(self.mark_cut())
     }
 
-    pub fn remove_through(&self, id: u64) -> Result<usize, WalError> {
-        let id = id.min(self.shared.active_segment.load(Relaxed).saturating_sub(1));
+    pub fn remove_through(&self, id: WalSegmentId) -> Result<usize, WalError> {
+        let id = id.min(WalSegmentId(
+            self.shared.active_segment.load(Relaxed).saturating_sub(1),
+        ));
         let mut removed = 0;
 
         for seg in segment::list(&self.config_dir)?
