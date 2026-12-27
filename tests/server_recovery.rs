@@ -42,7 +42,7 @@ impl Server {
             .args(["--listen", "127.0.0.1:0", "--data-dir"])
             .arg(data)
             .args([
-                "--max-buffer-samples",
+                "--buffer-flush-threshold-samples",
                 &threshold.to_string(),
                 "--durability",
                 durability,
@@ -218,6 +218,18 @@ fn active_wal(data: &Path) -> SegmentInfo {
     list(&data.join("wal")).unwrap().pop().unwrap()
 }
 
+/// Polls until `condition` holds, failing after a few seconds. The server flushes
+/// in the background, so a write is acknowledged before its flush has happened.
+async fn eventually(what: &str, condition: impl Fn() -> bool) {
+    time::timeout(PROCESS_TIMEOUT, async {
+        while !condition() {
+            time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
 #[tokio::test]
 async fn acknowledged_writes_recover_from_wal_alone_after_sigkill() {
     let dir = TempDir::new().unwrap();
@@ -269,8 +281,10 @@ async fn recover_across_flush(restore_old_wal: bool) {
     server
         .write(address, json!([input("a", &[(2000, 8)])]))
         .await;
-    assert_eq!(data_segments(data), 1);
-    assert!(!old.path.exists(), "checkpoint should remove the old WAL");
+    eventually("the flush and the removal of the old WAL", || {
+        data_segments(data) == 1 && !old.path.exists()
+    })
+    .await;
     server
         .write(address, json!([input("a", &[(3000, 9)])]))
         .await;

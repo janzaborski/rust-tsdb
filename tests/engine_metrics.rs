@@ -7,14 +7,33 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
-use tsdb::{ApiConfig, Db, DbConfig, router, run_engine_metrics};
+use tsdb::{
+    ApiConfig, Db, DbConfig, QueryConfig, QueryExecutor, QueryRuntime, router, run_engine_metrics,
+};
 
-fn db_config(path: &Path, max_buffer_samples: usize) -> DbConfig {
+fn db_config(path: &Path, buffer_flush_threshold_samples: usize) -> DbConfig {
     DbConfig::builder(path)
-        .max_buffer_samples(NonZeroUsize::new(max_buffer_samples).unwrap())
+        .buffer_flush_threshold_samples(NonZeroUsize::new(buffer_flush_threshold_samples).unwrap())
         .build()
         .unwrap()
+}
+
+/// Scrapes `/metrics` until `condition` holds for the body, failing after a few
+/// seconds. Flushes happen in the background, so their effects are only eventual.
+async fn scrape_until(app: &Router, what: &str, condition: impl Fn(&str) -> bool) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, body) = get(app, "/metrics").await;
+            if condition(&body) {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
 async fn get(app: &Router, path: &str) -> (StatusCode, String) {
@@ -55,11 +74,28 @@ async fn submit(app: &Router, name: &str, timestamps: &[u64]) -> StatusCode {
         .status()
 }
 
+/// A real query runtime, like the server's. Keep it alive as long as any router
+/// built from it: queries on a dropped runtime fail with 503 "shut down".
+fn query_runtime() -> QueryRuntime {
+    QueryRuntime::build(&QueryConfig::new()).unwrap()
+}
+
 #[tokio::test]
 async fn scrape_observes_ordinary_writes_and_failed_readiness_without_sampling() {
+    let query_runtime = query_runtime();
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(Db::open(db_config(dir.path(), 2)).unwrap());
-    let app = router(Arc::clone(&db), ApiConfig::new());
+    // A hard limit of 2 as well, so one buffered sample is an occupancy of 0.5.
+    let db_config = DbConfig::builder(dir.path())
+        .buffer_flush_threshold_samples(NonZeroUsize::new(2).unwrap())
+        .max_buffer_samples(NonZeroUsize::new(2).unwrap())
+        .build()
+        .unwrap();
+    let db = Arc::new(Db::open(db_config).unwrap());
+    let app = router(
+        Arc::clone(&db),
+        ApiConfig::new(),
+        QueryExecutor::new(&query_runtime),
+    );
     // The reserved prefix is a convention. Ingestion treats all names alike.
     assert_eq!(
         submit(&app, "tsdb_engine_example", &[10, 10, 9]).await,
@@ -84,7 +120,7 @@ async fn scrape_observes_ordinary_writes_and_failed_readiness_without_sampling()
         submit(&app, "workload", &[10]).await,
         StatusCode::NO_CONTENT
     );
-    let (_, after) = get(&app, "/metrics").await;
+    let after = scrape_until(&app, "the flush", |body| metric(body, "segments") == 1.0).await;
     assert_eq!(metric(&after, "samples_accepted_total"), 2.0);
     assert_eq!(metric(&after, "buffered_samples"), 0.0);
     assert_eq!(metric(&after, "flushed_samples_total"), 2.0);
@@ -92,10 +128,15 @@ async fn scrape_observes_ordinary_writes_and_failed_readiness_without_sampling()
     assert!(metric(&after, "segment_bytes") > 0.0);
 
     std::fs::create_dir(dir.path().join("segment-00000000000000000001.tmp")).unwrap();
+    // The write itself succeeds; the background flush it triggers fails.
     assert_eq!(
         submit(&app, "workload", &[11, 12]).await,
         StatusCode::NO_CONTENT
     );
+    scrape_until(&app, "the failed flush", |body| {
+        metric(body, "ready") == 0.0
+    })
+    .await;
     assert_eq!(
         get(&app, "/readyz").await.0,
         StatusCode::SERVICE_UNAVAILABLE
@@ -123,14 +164,19 @@ async fn scrape_observes_ordinary_writes_and_failed_readiness_without_sampling()
 
 #[tokio::test]
 async fn sampler_writes_queryable_history_that_survives_reopen() {
+    let query_runtime = query_runtime();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Db::open(db_config(dir.path(), 1000)).unwrap());
-    let app = router(Arc::clone(&db), ApiConfig::new());
-    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let app = router(
+        Arc::clone(&db),
+        ApiConfig::new(),
+        QueryExecutor::new(&query_runtime),
+    );
+    let shutdown_token = CancellationToken::new();
     let sampler = tokio::spawn(run_engine_metrics(
         Arc::clone(&db),
         Duration::from_millis(20),
-        shutdown,
+        shutdown_token.clone(),
     ));
     let client_query = "/api/v1/query?query=tsdb_engine_http_samples_submitted_per_second";
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -145,7 +191,7 @@ async fn sampler_writes_queryable_history_that_survives_reopen() {
     })
     .await
     .expect("sampler should record a rate");
-    stop.send(()).unwrap();
+    shutdown_token.cancel();
     sampler.await.unwrap();
     let (_, scrape) = get(&app, "/metrics").await;
     assert!(metric(&scrape, "samples_accepted_total") > 0.0);
@@ -157,6 +203,7 @@ async fn sampler_writes_queryable_history_that_survives_reopen() {
     let app = router(
         Arc::new(Db::open(db_config(dir.path(), 1000)).unwrap()),
         ApiConfig::new(),
+        QueryExecutor::new(&query_runtime),
     );
     let (status, catalog) = get(&app, "/api/v1/label/__name__/values").await;
     assert_eq!(status, StatusCode::OK);

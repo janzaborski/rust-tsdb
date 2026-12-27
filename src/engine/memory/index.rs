@@ -304,7 +304,7 @@ mod tests {
     use crate::model::MatcherOperator;
 
     fn label_set(pairs: &[(&str, &str)]) -> LabelSet {
-        LabelSet::from_pairs(pairs.iter().copied())
+        LabelSet::from_pairs(pairs.iter().copied()).unwrap()
     }
 
     fn not_equal(name: &str, value: &str) -> Matcher {

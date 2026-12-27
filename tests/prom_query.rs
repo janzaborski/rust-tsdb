@@ -8,30 +8,47 @@ use std::path::Path;
 use std::sync::Arc;
 use tower::ServiceExt;
 use tsdb::{
-    ApiConfig, Db, DbConfig, WriteBatch,
+    ApiConfig, DEFAULT_MAX_BUFFER_SAMPLES, Db, DbConfig, QueryConfig, QueryExecutor, QueryRuntime,
+    WriteBatch,
     model::{LabelSet, Sample},
     router,
 };
 
-fn db_config(path: &Path, max_buffer_samples: usize) -> DbConfig {
+fn db_config(path: &Path, buffer_flush_threshold_samples: usize) -> DbConfig {
+    // The hard limit may not be below the flush threshold, so a threshold meant as
+    // "never flush" raises the limit with it.
+    let max_buffer_samples = buffer_flush_threshold_samples.max(DEFAULT_MAX_BUFFER_SAMPLES.get());
     DbConfig::builder(path)
+        .buffer_flush_threshold_samples(NonZeroUsize::new(buffer_flush_threshold_samples).unwrap())
         .max_buffer_samples(NonZeroUsize::new(max_buffer_samples).unwrap())
         .build()
         .unwrap()
 }
 
+/// A real query runtime, like the server's. Keep it alive as long as any router
+/// built from it: queries on a dropped runtime fail with 503 "shut down".
+fn query_runtime() -> QueryRuntime {
+    QueryRuntime::build(&QueryConfig::new()).unwrap()
+}
+
 #[tokio::test]
 async fn queries_merge_disk_and_memory_and_survive_restart() {
+    let query_runtime = query_runtime();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Db::open(db_config(dir.path(), 2)).unwrap());
-    let labels = LabelSet::from_pairs([("__name__", "temperature_celsius"), ("host", "a")]);
+    let labels =
+        LabelSet::from_pairs([("__name__", "temperature_celsius"), ("host", "a")]).unwrap();
     for (t, v) in [(1000, 1.0), (2000, 2.0), (3000, 3.0)] {
         db.write(WriteBatch {
             series: vec![(labels.clone(), vec![Sample::new(t, v)])],
         })
         .unwrap();
     }
-    let app = router(db.clone(), ApiConfig::new());
+    let app = router(
+        db.clone(),
+        ApiConfig::new(),
+        QueryExecutor::new(&query_runtime),
+    );
     let response = app
         .clone()
         .oneshot(
@@ -68,6 +85,7 @@ async fn queries_merge_disk_and_memory_and_survive_restart() {
     let app = router(
         Arc::new(Db::open(db_config(dir.path(), 2)).unwrap()),
         ApiConfig::new(),
+        QueryExecutor::new(&query_runtime),
     );
     let response = app
         .oneshot(
@@ -109,19 +127,23 @@ async fn request_json(
 
 #[tokio::test]
 async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
+    let query_runtime = query_runtime();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Db::open(db_config(dir.path(), usize::MAX / 2)).unwrap());
     db.write(WriteBatch {
         series: vec![(
-            LabelSet::from_pairs([("__name__", "cpu")]),
+            LabelSet::from_pairs([("__name__", "cpu")]).unwrap(),
             vec![Sample::new(1000, 4.0)],
         )],
     })
     .unwrap();
 
+    let short_runtime =
+        QueryRuntime::build(&QueryConfig::builder().query_lookback_ms(500).build()).unwrap();
     let short = router(
         db.clone(),
-        ApiConfig::builder().query_lookback_ms(500).build(),
+        ApiConfig::new(),
+        QueryExecutor::new(&short_runtime),
     );
     for (uri, form, expected) in [
         (
@@ -146,9 +168,12 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
         assert_eq!(body["data"]["result"], expected, "{uri}");
     }
 
+    let exact_runtime =
+        QueryRuntime::build(&QueryConfig::builder().query_lookback_ms(0).build()).unwrap();
     let exact = router(
         db.clone(),
-        ApiConfig::builder().query_lookback_ms(0).build(),
+        ApiConfig::new(),
+        QueryExecutor::new(&exact_runtime),
     );
     let (_, body) = request_json(
         &exact,
@@ -158,16 +183,21 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
     .await;
     assert_eq!(body["data"]["result"][0]["values"], json!([[1.0, "4"]]));
 
-    let default = router(db, ApiConfig::new());
+    let default = router(db, ApiConfig::new(), QueryExecutor::new(&query_runtime));
     let (_, body) = request_json(&default, "/api/v1/query?query=cpu&time=301", None).await;
     assert_eq!(body["data"]["result"][0]["value"], json!([301.0, "4"]));
 }
 
 #[tokio::test]
 async fn discovers_metrics_and_labels_from_the_catalog_after_restart() {
+    let query_runtime = query_runtime();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Db::open(db_config(dir.path(), 100)).unwrap());
-    let app = router(db.clone(), ApiConfig::new());
+    let app = router(
+        db.clone(),
+        ApiConfig::new(),
+        QueryExecutor::new(&query_runtime),
+    );
     let metrics = "/api/v1/label/__name__/values";
     let (status, body) = request_json(&app, metrics, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -176,15 +206,17 @@ async fn discovers_metrics_and_labels_from_the_catalog_after_restart() {
     db.write(WriteBatch {
         series: vec![
             (
-                LabelSet::from_pairs([("__name__", "memory"), ("host", "z")]),
+                LabelSet::from_pairs([("__name__", "memory"), ("host", "z")]).unwrap(),
                 vec![Sample::new(1, 1.0)],
             ),
             (
-                LabelSet::from_pairs([("__name__", "cpu"), ("host", "b"), ("region", "west")]),
+                LabelSet::from_pairs([("__name__", "cpu"), ("host", "b"), ("region", "west")])
+                    .unwrap(),
                 vec![Sample::new(1, 1.0)],
             ),
             (
-                LabelSet::from_pairs([("__name__", "cpu"), ("host", "a"), ("region", "west")]),
+                LabelSet::from_pairs([("__name__", "cpu"), ("host", "a"), ("region", "west")])
+                    .unwrap(),
                 vec![Sample::new(1, 1.0)],
             ),
         ],
@@ -196,6 +228,7 @@ async fn discovers_metrics_and_labels_from_the_catalog_after_restart() {
     let app = router(
         Arc::new(Db::open(db_config(dir.path(), 100)).unwrap()),
         ApiConfig::new(),
+        QueryExecutor::new(&query_runtime),
     );
     for (uri, form, expected) in [
         (metrics, None, json!(["cpu", "memory"])),
@@ -246,10 +279,12 @@ async fn discovers_metrics_and_labels_from_the_catalog_after_restart() {
 
 #[tokio::test]
 async fn health_scalar_empty_and_errors() {
+    let query_runtime = query_runtime();
     let dir = tempfile::tempdir().unwrap();
     let app = router(
         Arc::new(Db::open(db_config(dir.path(), usize::MAX / 2)).unwrap()),
         ApiConfig::new(),
+        QueryExecutor::new(&query_runtime),
     );
     for (uri, status, kind) in [
         ("/api/v1/query?query=1%2B1&time=1", 200, "scalar"),
@@ -316,6 +351,7 @@ async fn health_scalar_empty_and_errors() {
 
 #[tokio::test]
 async fn range_query_rejects_more_than_one_million_result_points() {
+    let query_runtime = query_runtime();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Db::open(db_config(dir.path(), usize::MAX / 2)).unwrap());
     db.write(WriteBatch {
@@ -323,14 +359,15 @@ async fn range_query_rejects_more_than_one_million_result_points() {
             .map(|host| {
                 let host = host.to_string();
                 (
-                    LabelSet::from_pairs([("__name__", "temperature"), ("host", host.as_str())]),
+                    LabelSet::from_pairs([("__name__", "temperature"), ("host", host.as_str())])
+                        .unwrap(),
                     vec![Sample::new(0, 7.0)],
                 )
             })
             .collect(),
     })
     .unwrap();
-    let app = router(db, ApiConfig::new());
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(&query_runtime));
 
     // Each of 100 series contributes 10,001 points within the default lookback.
     let (status, body) = request_json(
@@ -358,11 +395,12 @@ async fn range_query_rejects_more_than_one_million_result_points() {
 
 #[tokio::test]
 async fn range_aggregations_use_the_same_window_across_disk_and_memory() {
+    let query_runtime = query_runtime();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Db::open(db_config(dir.path(), 4)).unwrap());
     let series = |host, samples: &[(u64, f64)]| {
         (
-            LabelSet::from_pairs([("__name__", "temperature"), ("host", host)]),
+            LabelSet::from_pairs([("__name__", "temperature"), ("host", host)]).unwrap(),
             samples.iter().map(|&(t, v)| Sample::new(t, v)).collect(),
         )
     };
@@ -377,7 +415,7 @@ async fn range_aggregations_use_the_same_window_across_disk_and_memory() {
         series: vec![series("a", &[(3000, 2.0)]), series("b", &[(3000, 6.0)])],
     })
     .unwrap();
-    let app = router(db, ApiConfig::new());
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(&query_runtime));
     for (function, a, b, next_a, next_b) in [
         ("avg", "3", "7", "2", "6"),
         ("min", "2", "6", "2", "6"),

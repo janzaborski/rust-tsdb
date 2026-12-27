@@ -17,15 +17,17 @@ use axum::{
 
 use crate::engine::Db;
 use crate::server::engine_metrics::render_engine_metrics;
+use crate::server::query_executor::QueryExecutor;
 pub use config::{
     ApiConfig, ApiConfigBuilder, DEFAULT_MAX_DECOMPRESSED_BODY_BYTES,
-    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,
+    DEFAULT_MAX_REQUEST_BODY_BYTES,
 };
 
 #[derive(Clone)]
 struct ApiState {
     db: Arc<Db>,
     api_config: ApiConfig,
+    query_executor: QueryExecutor,
 }
 
 impl FromRef<ApiState> for Arc<Db> {
@@ -40,7 +42,13 @@ impl FromRef<ApiState> for ApiConfig {
     }
 }
 
-pub fn router(db: Arc<Db>, api_config: ApiConfig) -> Router {
+impl FromRef<ApiState> for QueryExecutor {
+    fn from_ref(input: &ApiState) -> Self {
+        input.query_executor.clone()
+    }
+}
+
+pub fn router(db: Arc<Db>, api_config: ApiConfig, query_executor: QueryExecutor) -> Router {
     Router::new()
         .route(
             "/api/v1/query",
@@ -66,7 +74,11 @@ pub fn router(db: Arc<Db>, api_config: ApiConfig) -> Router {
         .layer(DefaultBodyLimit::max(
             api_config.max_request_body_bytes.get(),
         ))
-        .with_state(ApiState { db, api_config })
+        .with_state(ApiState {
+            db,
+            api_config,
+            query_executor,
+        })
 }
 
 async fn engine_metrics(State(db): State<Arc<Db>>) -> Response {

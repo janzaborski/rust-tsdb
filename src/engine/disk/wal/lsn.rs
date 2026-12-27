@@ -29,7 +29,7 @@ impl std::str::FromStr for Durability {
             "none" => Ok(Self::None),
             "written" => Ok(Self::Written),
             _ => Err(format!(
-                "unknown durabilty: {s:?} (expected none or written)"
+                "unknown durability: {s:?} (expected none or written)"
             )),
         }
     }

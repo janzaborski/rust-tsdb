@@ -1,4 +1,4 @@
-use crate::model::{LabelSet, Sample};
+use crate::model::{LabelSet, LabelSetError, Sample};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -34,6 +34,9 @@ pub enum DecodeError {
 
     #[error("negative timestamp {0}")]
     NegativeTimestamp(i64),
+
+    #[error(transparent)]
+    Labels(#[from] LabelSetError),
 }
 
 type Result<T> = std::result::Result<T, DecodeError>;
@@ -119,7 +122,7 @@ fn decode_series<'a>(
         out.push(decode_sample(s)?);
     }
 
-    Ok(Some((LabelSet::from_sorted_pairs(labels), out)))
+    Ok(Some((LabelSet::from_sorted_pairs(labels)?, out)))
 }
 
 fn decode_label(buf: &[u8]) -> Result<(&str, &str)> {
