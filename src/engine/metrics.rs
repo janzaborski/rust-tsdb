@@ -49,7 +49,7 @@ metrics! {
     SegmentBytes, "segment_bytes", "gauge", "Size of committed data segments.";
     Flushes, "flushes_total", "counter", "Completed data flush attempts.";
     FlushErrors, "flush_errors_total", "counter", "Failed data flush attempts.";
-    FlushTime, "flush_duration_seconds_total", "counter", "Cumulative data flush duration, including WAL cut and cleanup.";
+    FlushTime, "flush_duration_seconds_total", "counter", "Cumulative data flush duration, including WAL prune and cleanup.";
     Flushed, "flushed_samples_total", "counter", "Samples committed to data segments.";
     SegmentWrittenBytes, "segment_written_bytes_total", "counter", "Bytes committed to data segments since startup.";
     WalQueue, "wal_queue_bytes", "gauge", "Bytes queued in the WAL buffer.";

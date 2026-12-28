@@ -1,6 +1,3 @@
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::thread::Thread;
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -35,13 +32,9 @@ impl std::str::FromStr for Durability {
     }
 }
 
-/// The published `written` LSN, a count for group
-/// commit and the flusher's handle to wake it.
-#[derive(Default)]
-pub struct Progress {
+/// The published `written` LSN and a count for group commit.
+pub(crate) struct Progress {
     written: watch::Sender<Lsn>,
-    waiters: AtomicUsize,
-    flusher: OnceLock<Thread>,
 }
 
 fn advance(cur: &mut Lsn, to: Lsn) -> bool {
@@ -53,55 +46,36 @@ fn advance(cur: &mut Lsn, to: Lsn) -> bool {
     }
 }
 
-struct WaiterGuard<'a>(&'a AtomicUsize);
-
-impl<'a> WaiterGuard<'a> {
-    fn new(c: &'a AtomicUsize) -> Self {
-        c.fetch_add(1, Relaxed);
-        Self(c)
-    }
-}
-
-impl Drop for WaiterGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Relaxed);
-    }
-}
-
 impl Progress {
-    pub fn set_flusher(&self, flusher: Thread) {
-        let _ = self.flusher.set(flusher);
+    pub(crate) fn new(start_lsn: Lsn) -> Self {
+        Self {
+            written: watch::Sender::new(start_lsn),
+        }
     }
 
-    pub fn written(&self) -> Lsn {
+    pub(super) fn written(&self) -> Lsn {
         *self.written.borrow()
     }
 
-    pub fn has_waiters(&self) -> bool {
+    pub(super) fn has_waiters(&self) -> bool {
         self.waiter_count() > 0
     }
 
-    pub fn waiter_count(&self) -> usize {
-        self.waiters.load(Relaxed)
+    pub(super) fn waiter_count(&self) -> usize {
+        self.written.receiver_count()
     }
 
-    pub fn unpark_flusher(&self) {
-        if let Some(t) = self.flusher.get() {
-            t.unpark();
-        }
-    }
-
-    pub fn publish_written(&self, lsn: Lsn) {
+    pub(super) fn publish_written(&self, lsn: Lsn) {
         self.written.send_if_modified(|w| advance(w, lsn));
     }
 
-    pub async fn wait(&self, lsn: Lsn, level: Durability) {
+    pub(super) async fn wait(&self, lsn: Lsn, level: Durability, on_wait: impl FnOnce()) {
         if level == Durability::None || self.written() >= lsn {
             return;
         }
-        let _guard = WaiterGuard::new(&self.waiters);
+
         let mut rx = self.written.subscribe();
-        self.unpark_flusher();
+        on_wait();
         let _ = rx.wait_for(|&curr| curr >= lsn).await;
     }
 }

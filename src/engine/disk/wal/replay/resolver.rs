@@ -1,6 +1,7 @@
-use super::record::{SamplesEntry, SeriesEntry, WalRecord};
-use crate::model::{LabelSet, Sample, SeriesId};
 use std::collections::HashMap;
+
+use super::super::format::record::{SamplesEntry, SeriesEntry, WalRecord};
+use crate::model::{LabelSet, Sample, SeriesId};
 
 pub trait ReplaySink {
     fn series(&mut self, labels: LabelSet) -> SeriesId;
@@ -15,14 +16,14 @@ pub struct ResolveStats {
 }
 
 #[derive(Default)]
-pub(crate) struct Resolver {
+pub(super) struct Resolver {
     ids: HashMap<SeriesId, SeriesId>,
     pending: HashMap<SeriesId, Vec<Vec<Sample>>>,
     stats: ResolveStats,
 }
 
 impl Resolver {
-    pub(crate) fn apply(&mut self, record: WalRecord, sink: &mut impl ReplaySink) {
+    pub(super) fn apply(&mut self, record: WalRecord, sink: &mut impl ReplaySink) {
         for SeriesEntry { id, labels } in record.series {
             let sink_id = sink.series(labels);
             self.ids.insert(id, sink_id);
@@ -41,7 +42,7 @@ impl Resolver {
         }
     }
 
-    pub(crate) fn finish(mut self) -> ResolveStats {
+    pub(super) fn finish(mut self) -> ResolveStats {
         self.stats.unknown_series = self.pending.len() as u64;
         self.stats.dropped_samples = self
             .pending

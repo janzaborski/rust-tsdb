@@ -15,10 +15,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 use tempfile::{NamedTempFile, TempDir};
 use tokio::{net::TcpStream, time};
-use tsdb::engine::disk::wal::{
-    RecordKind,
-    record::RecordHeader,
-    segment::{SegmentInfo, file_name, list},
+use tsdb::engine::disk::wal::format::{
+    record::{RecordHeader, RecordKind},
+    segment::{WalSegmentInfo, list_wal_segments, wal_segment_file_name},
 };
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -214,8 +213,8 @@ fn data_segments(data: &Path) -> usize {
         .count()
 }
 
-fn active_wal(data: &Path) -> SegmentInfo {
-    list(&data.join("wal")).unwrap().pop().unwrap()
+fn active_wal(data: &Path) -> WalSegmentInfo {
+    list_wal_segments(&data.join("wal")).unwrap().pop().unwrap()
 }
 
 /// Polls until `condition` holds, failing after a few seconds. The server flushes
@@ -400,7 +399,7 @@ async fn corruption_in_an_older_wal_file_prevents_startup() {
     let mut bytes = fs::read(&old.path).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     fs::write(old.path, bytes).unwrap();
-    File::create_new(data.join("wal").join(file_name(old.id + 1))).unwrap();
+    File::create_new(data.join("wal").join(wal_segment_file_name(old.id.next()))).unwrap();
 
     let mut broken = Server::spawn(data, 100, "written");
     assert_eq!(broken.exit().await.code(), Some(1), "{}", broken.logs());

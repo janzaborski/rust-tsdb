@@ -1,237 +1,101 @@
-mod buffer;
-pub mod codec;
+pub mod config;
 pub mod error;
-mod flusher;
-mod lsn;
-pub mod reader;
-pub mod record;
-pub mod replay;
-pub mod segment;
-mod writer;
+pub mod format;
+mod replay;
+mod write;
 
-pub use codec::LabelSetEncoding;
-pub use error::{AppendError, CodecError, Corruption, WalError};
-pub use lsn::{Durability, Lsn};
-pub use reader::RecoveryReport;
-pub use record::{RecordKind, SamplesEntry, SeriesEntry, WalRecord};
-pub use replay::{ReplaySink, ResolveStats};
-pub use writer::WalWriter;
+#[cfg(test)]
+mod tests;
 
-use buffer::WalBuffer;
-use flusher::{Cut, Threads};
-use lsn::Progress;
-use segment::ActiveSegment;
-use std::fs::{self, File};
-use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::fs;
+use std::io;
+use std::sync::Arc;
+use std::time::Instant;
 
 use crate::engine::metrics::{EngineMetrics, Metric};
+use format::segment::ActiveWalSegment;
+use replay::reader;
+use write::{WalWorkers, buffer::WalBuffer, durability::Progress};
 
-pub const DEFAULT_SEGMENT_MAX_BYTES: NonZeroU64 = NonZeroU64::new(128 << 20).unwrap();
-pub const DEFAULT_FLUSH_THRESHOLD: NonZeroUsize = NonZeroUsize::new(4 << 20).unwrap();
-pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
-pub const DEFAULT_BUFFER_CAPACITY: NonZeroUsize = NonZeroUsize::new(8 << 20).unwrap();
-pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(1);
-pub const DEFAULT_USE_WRITEBACK: bool = true;
-pub const DEFAULT_GROUP_COMMIT_BYTES: NonZeroUsize = NonZeroUsize::new(256 << 10).unwrap();
-pub const DEFAULT_GROUP_COMMIT_DELAY: Duration = Duration::from_micros(200);
-pub const DEFAULT_GROUP_COMMIT: Option<GroupCommit> = Some(GroupCommit {
-    delay: DEFAULT_GROUP_COMMIT_DELAY,
-    bytes: DEFAULT_GROUP_COMMIT_BYTES,
-});
-
-#[derive(Clone, Copy, Debug)]
-pub struct GroupCommit {
-    pub(crate) delay: Duration,
-    pub(crate) bytes: NonZeroUsize,
-}
-
-impl GroupCommit {
-    pub fn new(delay: Duration, bytes: NonZeroUsize) -> Self {
-        Self { delay, bytes }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct WalConfig {
-    pub(crate) dir: PathBuf,
-    pub(crate) segment_max_bytes: NonZeroU64,
-    pub(crate) flush_interval: Duration,
-    pub(crate) flush_threshold: NonZeroUsize,
-    pub(crate) buffer_capacity: NonZeroUsize,
-    pub(crate) sync_interval: Duration,
-    pub(crate) use_writeback: bool,
-    pub(crate) group_commit: Option<GroupCommit>,
-}
-
-#[must_use]
-pub struct WalConfigBuilder(WalConfig);
-
-impl WalConfig {
-    pub fn builder(dir: impl Into<PathBuf>) -> WalConfigBuilder {
-        WalConfigBuilder(Self {
-            dir: dir.into(),
-            segment_max_bytes: DEFAULT_SEGMENT_MAX_BYTES,
-            flush_interval: DEFAULT_FLUSH_INTERVAL,
-            flush_threshold: DEFAULT_FLUSH_THRESHOLD,
-            buffer_capacity: DEFAULT_BUFFER_CAPACITY,
-            sync_interval: DEFAULT_SYNC_INTERVAL,
-            use_writeback: DEFAULT_USE_WRITEBACK,
-            group_commit: DEFAULT_GROUP_COMMIT,
-        })
-    }
-
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self::builder(dir).0
-    }
-}
-
-impl WalConfigBuilder {
-    pub fn segment_max_bytes(mut self, v: NonZeroU64) -> Self {
-        self.0.segment_max_bytes = v;
-        self
-    }
-
-    pub fn flush_interval(mut self, v: Duration) -> Self {
-        self.0.flush_interval = v;
-        self
-    }
-
-    pub fn flush_threshold(mut self, v: NonZeroUsize) -> Self {
-        self.0.flush_threshold = v;
-        self
-    }
-
-    pub fn buffer_capacity(mut self, v: NonZeroUsize) -> Self {
-        self.0.buffer_capacity = v;
-        self
-    }
-
-    pub fn sync_interval(mut self, v: Duration) -> Self {
-        self.0.sync_interval = v;
-        self
-    }
-
-    pub fn use_writeback(mut self, v: bool) -> Self {
-        self.0.use_writeback = v;
-        self
-    }
-
-    pub fn group_commit_delay(mut self, v: Duration) -> Self {
-        if let Some(gc) = &mut self.0.group_commit {
-            gc.delay = v;
-        } else {
-            self.0.group_commit = Some(GroupCommit {
-                delay: v,
-                bytes: DEFAULT_GROUP_COMMIT_BYTES,
-            });
-        }
-
-        self
-    }
-
-    pub fn group_commit_bytes(mut self, v: NonZeroUsize) -> Self {
-        if let Some(gc) = &mut self.0.group_commit {
-            gc.bytes = v;
-        } else {
-            self.0.group_commit = Some(GroupCommit {
-                delay: DEFAULT_GROUP_COMMIT_DELAY,
-                bytes: v,
-            });
-        }
-
-        self
-    }
-
-    pub fn group_commit(mut self, v: Option<GroupCommit>) -> Self {
-        self.0.group_commit = v;
-        self
-    }
-
-    fn nonzero(field: &'static str, dur: Duration) -> Result<(), WalError> {
-        if dur.is_zero() {
-            Err(WalError::Config(format!("{field} must be nonzero")))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn build(self) -> Result<WalConfig, WalError> {
-        Self::nonzero("flush_interval", self.0.flush_interval)?;
-        Self::nonzero("sync_interval", self.0.sync_interval)?;
-        if let Some(gc) = self.0.group_commit {
-            Self::nonzero("group_commit_delay", gc.delay)?;
-        }
-
-        Ok(self.0)
-    }
-}
+pub use config::{
+    DEFAULT_WAL_BUFFER_CAPACITY, DEFAULT_WAL_FLUSH_INTERVAL, DEFAULT_WAL_FLUSH_THRESHOLD,
+    DEFAULT_WAL_GROUP_COMMIT_BYTES, DEFAULT_WAL_GROUP_COMMIT_DELAY, DEFAULT_WAL_SEGMENT_MAX_BYTES,
+    DEFAULT_WAL_SYNC_INTERVAL, DEFAULT_WAL_USE_WRITEBACK, GroupCommit, WalConfig, WalConfigBuilder,
+};
+pub use error::{AppendError, CheckpointError, CodecError, Corruption, WalError};
+pub use format::segment::WalSegmentId;
+pub use replay::reader::{RecoveryReport, TruncatedTail};
+pub use replay::resolver::{ReplaySink, ResolveStats};
+pub use write::buffer_writer::WalWriter;
+pub use write::durability::{Durability, Lsn};
 
 pub(crate) struct Shared {
     pub(crate) buffer: WalBuffer,
     pub(crate) progress: Progress,
-    pub(crate) sync_file: Mutex<Arc<File>>,
-    pub(crate) active_segment: AtomicU64,
-    pub(crate) cut: Cut,
     pub(crate) metrics: Arc<EngineMetrics>,
+    pub(crate) start_lsn: Lsn,
 }
 
 pub struct Wal {
     shared: Arc<Shared>,
-    config_dir: PathBuf,
-    threads: Threads,
+    workers: WalWorkers,
     recovery: RecoveryReport,
 }
 
-pub struct CutTicket(Lsn);
-
 impl Wal {
-    pub(crate) fn open(
+    pub fn open(config: WalConfig, sink: &mut impl ReplaySink) -> Result<Self, WalError> {
+        Self::open_with_metrics(config, Arc::new(EngineMetrics::default()), sink)
+    }
+
+    pub(crate) fn open_with_metrics(
         config: WalConfig,
-        sink: &mut impl ReplaySink,
         metrics: Arc<EngineMetrics>,
+        sink: &mut impl ReplaySink,
     ) -> Result<Self, WalError> {
-        let dir_existed = config.dir.exists();
-        fs::create_dir_all(&config.dir)?;
+        let replay_started = Instant::now();
+        let (recovery, closed_wal_segments) = reader::replay(&config.dir, sink)?;
 
-        if !dir_existed
-            && let Some(parent) = config.dir.parent().filter(|p| !p.as_os_str().is_empty())
-        {
-            segment::sync_dir(parent)?;
-        }
-
-        let started = Instant::now();
-        let recovery = reader::replay(&config.dir, sink)?;
-        metrics.time(Metric::ReplayTime, started.elapsed());
+        metrics.time(Metric::ReplayTime, replay_started.elapsed());
         metrics.set(Metric::ReplaySegments, recovery.segments as u64);
         metrics.set(Metric::ReplayRecords, recovery.records);
         metrics.set(
             Metric::ReplayTruncated,
-            recovery.truncated.map_or(0, |(_, _, dropped)| dropped),
+            recovery.truncated.map_or(0, |tail| tail.dropped_bytes),
         );
         metrics.set(Metric::ReplayUnknown, recovery.series.unknown_series);
         metrics.set(Metric::ReplayDropped, recovery.series.dropped_samples);
-        let segment =
-            ActiveSegment::create(&config.dir, recovery.last_segment.map_or(1, |id| id + 1))?;
+
+        fs::create_dir_all(&config.dir)?;
+
+        let start_lsn = recovery.end_lsn;
+        let next_segment_id = recovery
+            .last_segment_id
+            .map_or(WalSegmentId::FIRST, WalSegmentId::next);
+        let active_wal_segment = ActiveWalSegment::create(&config.dir, next_segment_id, start_lsn)?;
 
         let shared = Arc::new(Shared {
-            buffer: WalBuffer::new(config.buffer_capacity.get(), config.flush_threshold.get()),
-            progress: Progress::default(),
-            sync_file: Mutex::new(segment.file()),
-            active_segment: AtomicU64::new(segment.info.id),
-            cut: Cut::default(),
+            buffer: WalBuffer::new(
+                config.buffer_capacity.get(),
+                config.flush_threshold.get(),
+                start_lsn,
+                config.group_commit.map(|gc| gc.bytes.get()),
+            ),
+            progress: Progress::new(start_lsn),
             metrics,
+            start_lsn,
         });
 
-        let threads = Threads::spawn(&shared, segment, &config)?;
+        let workers = WalWorkers::spawn(
+            Arc::clone(&shared),
+            active_wal_segment,
+            closed_wal_segments,
+            recovery.checkpoint_lsn,
+            &config,
+        )?;
 
         Ok(Self {
             shared,
-            config_dir: config.dir,
-            threads,
+            workers,
             recovery,
         })
     }
@@ -240,63 +104,29 @@ impl Wal {
         WalWriter::new(Arc::clone(&self.shared))
     }
 
-    pub fn mark_cut(&self) -> CutTicket {
-        let lsn = self.shared.buffer.mark_cut();
-        self.shared.progress.unpark_flusher();
-
-        CutTicket(lsn)
-    }
-
-    pub fn wait_cut(&self, _ticket: CutTicket) -> u64 {
-        self.shared.cut.wait()
-    }
-
-    pub fn cut(&self) -> u64 {
-        self.wait_cut(self.mark_cut())
-    }
-
-    pub fn remove_through(&self, id: u64) -> Result<usize, WalError> {
-        let id = id.min(self.shared.active_segment.load(Relaxed).saturating_sub(1));
-        let mut removed = 0;
-
-        for seg in segment::list(&self.config_dir)?
-            .into_iter()
-            .filter(|s| s.id <= id)
-        {
-            fs::remove_file(&seg.path)?;
-            removed += 1;
-            self.shared.metrics.add(Metric::WalRemoved, 1);
-        }
-
-        if removed > 0 {
-            segment::sync_dir(&self.config_dir)?;
-        }
-
-        Ok(removed)
-    }
-
     pub fn recovery(&self) -> &RecoveryReport {
         &self.recovery
     }
 
-    pub fn close(mut self) -> Result<(), WalError> {
+    pub fn current_lsn(&self) -> Lsn {
+        self.shared.buffer.end_lsn()
+    }
+
+    pub fn prune_through(&self, lsn: Lsn) {
+        self.shared.buffer.request_prune(lsn);
+    }
+
+    pub fn close(mut self) -> io::Result<()> {
         self.shared.buffer.close();
-        Ok(self.threads.join()?)
+        self.workers.join()
     }
 }
 
 impl Drop for Wal {
     fn drop(&mut self) {
         self.shared.buffer.close();
-        let _ = self.threads.join();
+        if let Err(error) = self.workers.join() {
+            tracing::error!(%error, "wal shutdown failed in drop");
+        }
     }
 }
-
-impl CutTicket {
-    pub fn lsn(&self) -> Lsn {
-        self.0
-    }
-}
-
-#[cfg(test)]
-mod tests;
