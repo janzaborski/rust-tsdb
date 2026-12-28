@@ -1,11 +1,9 @@
 use std::mem;
 use std::sync::{Condvar, Mutex};
+use std::time::Instant;
 
-use crate::engine::disk::wal::WalConfig;
-use crate::engine::disk::wal::write::durability::Progress;
-
-use super::super::error::AppendError;
-use super::durability::Lsn;
+use super::super::{config::WalConfig, error::AppendError};
+use super::durability::{Lsn, Progress};
 
 /// Records waiting to be written. Writers encode outside the lock and only
 /// copy in under it, the flusher swaps the whole Vec out.
@@ -13,6 +11,7 @@ pub(crate) struct WalBuffer {
     inner: Mutex<Inner>,
     flush_threshold: usize,
     wake: Condvar,
+    group_commit_bytes: Option<usize>,
 }
 
 struct Inner {
@@ -29,7 +28,12 @@ pub(super) enum FlushWork {
 }
 
 impl WalBuffer {
-    pub(crate) fn new(capacity: usize, flush_threshold: usize, start_lsn: Lsn) -> Self {
+    pub(crate) fn new(
+        capacity: usize,
+        flush_threshold: usize,
+        start_lsn: Lsn,
+        group_commit_bytes: Option<usize>,
+    ) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 buffer: Vec::with_capacity(capacity),
@@ -39,6 +43,7 @@ impl WalBuffer {
             }),
             wake: Condvar::new(),
             flush_threshold,
+            group_commit_bytes,
         }
     }
 
@@ -53,13 +58,20 @@ impl WalBuffer {
         inner.buffer.extend_from_slice(record);
         inner.end_lsn.0 += record.len() as u64;
 
-        if before == 0
-            || before < self.flush_threshold && inner.buffer.len() >= self.flush_threshold
-        {
+        let after = inner.buffer.len();
+        let end_lsn = inner.end_lsn;
+        let crossed = |threshold| before < threshold && after >= threshold;
+        let should_wake = before == 0
+            || crossed(self.flush_threshold)
+            || self.group_commit_bytes.is_some_and(crossed);
+
+        drop(inner);
+
+        if should_wake {
             self.wake.notify_one();
         }
 
-        Ok(inner.end_lsn)
+        Ok(end_lsn)
     }
 
     pub(super) fn metric_progress(&self) -> (usize, u64) {
@@ -67,7 +79,7 @@ impl WalBuffer {
         (inner.buffer.len(), inner.end_lsn.0)
     }
 
-    pub(super) fn end_lsn(&self) -> Lsn {
+    pub(crate) fn end_lsn(&self) -> Lsn {
         self.inner.lock().unwrap().end_lsn
     }
 
@@ -87,11 +99,15 @@ impl WalBuffer {
 
     pub(crate) fn request_prune(&self, target: Lsn) {
         let mut inner = self.inner.lock().unwrap();
-        inner.prune_target = Some(inner.prune_target.map_or(target, |t| t.max(target)));
+
+        let clamped = target.min(inner.end_lsn);
+        inner.prune_target = Some(inner.prune_target.map_or(clamped, |t| t.max(clamped)));
+
+        drop(inner);
         self.wake.notify_one();
     }
 
-    pub(crate) fn notify_waiter(&self) {
+    pub(super) fn notify_waiter(&self) {
         drop(self.inner.lock().unwrap());
         self.wake.notify_one();
     }
@@ -102,5 +118,66 @@ impl WalBuffer {
         progress: &Progress,
         cfg: &WalConfig,
     ) -> FlushWork {
+        let mut inner = self.inner.lock().unwrap();
+        let mut flush_deadline: Option<Instant> = None;
+        let mut group_commit_deadline: Option<Instant> = None;
+
+        loop {
+            if let Some(target) = inner.prune_target
+                && (progress.written() >= target || inner.buffer.is_empty())
+            {
+                inner.prune_target = None;
+                return FlushWork::Prune(target);
+            }
+
+            if !inner.buffer.is_empty() {
+                let now = Instant::now();
+                let flush_due = *flush_deadline.get_or_insert(now + cfg.flush_interval);
+
+                let group_commit_ready = if progress.has_waiters() {
+                    match cfg.group_commit {
+                        None => true,
+                        Some(gc) if inner.buffer.len() >= gc.bytes.get() => true,
+                        Some(gc) => {
+                            let gc_due = *group_commit_deadline.get_or_insert(now + gc.delay);
+                            now >= gc_due
+                        }
+                    }
+                } else {
+                    group_commit_deadline = None;
+                    false
+                };
+
+                let should_write = inner.closed
+                    || inner.prune_target.is_some()
+                    || inner.buffer.len() >= self.flush_threshold
+                    || group_commit_ready
+                    || now >= flush_due;
+
+                if should_write {
+                    mem::swap(&mut inner.buffer, spare);
+                    return FlushWork::Write {
+                        end_lsn: inner.end_lsn,
+                    };
+                }
+
+                let next_wake = match group_commit_deadline {
+                    Some(gc_due) => flush_due.min(gc_due),
+                    None => flush_due,
+                };
+                let wait_for = next_wake.saturating_duration_since(now);
+                inner = self.wake.wait_timeout(inner, wait_for).unwrap().0;
+
+                continue;
+            }
+
+            if inner.closed {
+                return FlushWork::Closed;
+            }
+
+            flush_deadline = None;
+            group_commit_deadline = None;
+            inner = self.wake.wait(inner).unwrap();
+        }
     }
 }

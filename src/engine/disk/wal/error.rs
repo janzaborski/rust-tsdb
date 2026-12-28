@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::engine::disk::wal::format::segment::WalSegmentId;
+use super::format::segment::WalSegmentId;
 
 #[derive(Error, Debug)]
 pub enum Corruption {

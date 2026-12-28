@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::format::{record, segment};
 use super::*;
@@ -37,25 +38,26 @@ impl ReplaySink for Sink {
         let next = SeriesId(1000 + self.ids.len() as u64);
         *self.ids.entry(labels).or_insert(next)
     }
+
     fn samples(&mut self, id: SeriesId, samples: Vec<Sample>) {
         self.samples.entry(id).or_default().extend(samples);
     }
 }
 
-fn open(dir: &std::path::Path) -> (Wal, Sink) {
+fn open(dir: &Path) -> (Wal, Sink) {
     let mut sink = Sink::default();
-    let wal = Wal::open(WalConfig::new(dir), &mut sink, Arc::default()).unwrap();
+    let wal = Wal::open(WalConfig::new(dir), &mut sink).unwrap();
     (wal, sink)
 }
 
-fn reopen(dir: &std::path::Path) -> Sink {
+fn reopen(dir: &Path) -> Sink {
     let (wal, sink) = open(dir);
     wal.close().unwrap();
     sink
 }
 
-fn last_segment(dir: &std::path::Path) -> std::path::PathBuf {
-    segment::list(dir).unwrap().pop().unwrap().path
+fn last_segment(dir: &Path) -> PathBuf {
+    segment::list_wal_segments(dir).unwrap().pop().unwrap().path
 }
 
 #[test]
@@ -117,6 +119,62 @@ fn torn_tail_is_repaired_and_earlier_records_kept() {
 }
 
 #[test]
+fn torn_segment_header_on_last_segment_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (wal, _) = open(dir.path());
+        wal.writer()
+            .append([(SeriesId(1), &labels("a"))], [(SeriesId(1), &[s(1)][..])])
+            .unwrap();
+        wal.close().unwrap();
+    }
+
+    let torn_path = dir
+        .path()
+        .join(segment::wal_segment_file_name(WalSegmentId(2)));
+    std::fs::write(&torn_path, b"MiNI").unwrap();
+
+    let (wal, sink) = open(dir.path());
+    assert!(!torn_path.exists());
+    assert_eq!(
+        wal.recovery().truncated,
+        Some(TruncatedTail {
+            segment_id: WalSegmentId(2),
+            offset: 0,
+            dropped_bytes: 4,
+        })
+    );
+    assert_eq!(sink.of(&labels("a")), [s(1)]);
+    wal.close().unwrap();
+}
+
+#[test]
+fn unsupported_segment_version_on_last_segment_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join(segment::wal_segment_file_name(WalSegmentId::FIRST));
+
+    let mut header = [0u8; segment::WalSegmentHeader::ENCODED_LEN];
+    header[0..8].copy_from_slice(&segment::WAL_SEGMENT_MAGIC);
+    header[8..10].copy_from_slice(&99u16.to_le_bytes());
+    std::fs::write(&path, header).unwrap();
+
+    let err = Wal::open(WalConfig::new(dir.path()), &mut Sink::default())
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err,
+        WalError::Corrupt {
+            segment_id: WalSegmentId::FIRST,
+            offset: 0,
+            reason: Corruption::UnsupportedVersion(99),
+        }
+    ));
+    assert!(path.exists(), "unsupported version must not be deleted");
+}
+
+#[test]
 fn corruption_before_the_last_segment_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     for _ in 0..2 {
@@ -126,17 +184,15 @@ fn corruption_before_the_last_segment_is_an_error() {
             .unwrap();
         wal.close().unwrap();
     }
-    let first = segment::list(dir.path()).unwrap().remove(0).path;
+    let first = segment::list_wal_segments(dir.path())
+        .unwrap()
+        .remove(0)
+        .path;
     let mut f = OpenOptions::new().write(true).open(first).unwrap();
     f.seek(SeekFrom::Start(20)).unwrap();
     f.write_all(&[0xFF]).unwrap();
 
-    let err = Wal::open(
-        WalConfig::new(dir.path()),
-        &mut Sink::default(),
-        Arc::default(),
-    )
-    .err();
+    let err = Wal::open(WalConfig::new(dir.path()), &mut Sink::default()).err();
     assert!(matches!(err, Some(WalError::Corrupt { .. })));
 }
 
@@ -160,6 +216,7 @@ fn samples_logged_before_their_series_are_delivered() {
     got.sort_by_key(|x| x.timestamp);
     assert_eq!(got, [s(1), s(2)]);
     assert_eq!(wal.recovery().series.dropped_samples, 1);
+    wal.close().unwrap();
 }
 
 #[test]
@@ -183,29 +240,82 @@ fn wal_ids_are_mapped_through_series_records() {
 }
 
 #[test]
-fn cut_and_remove_drop_only_what_came_before() {
+fn prune_through_removes_closed_segments_and_keeps_newer_records() {
     let dir = tempfile::tempdir().unwrap();
     {
         let (wal, _) = open(dir.path());
-        let w = wal.writer();
-        w.append([(SeriesId(1), &labels("a"))], [(SeriesId(1), &[s(1)][..])])
+        wal.writer()
+            .append([(SeriesId(1), &labels("a"))], [(SeriesId(1), &[s(1)][..])])
             .unwrap();
-        let cut = wal.cut();
-        w.append([(SeriesId(1), &labels("a"))], [(SeriesId(1), &[s(2)][..])])
-            .unwrap();
-        wal.remove_through(cut).unwrap();
-        wal.remove_through(u64::MAX).unwrap(); // never touches the active segment
         wal.close().unwrap();
     }
+    {
+        let (wal, _) = open(dir.path());
+        let replayed_end_lsn = wal.recovery().end_lsn;
+        wal.prune_through(replayed_end_lsn);
+        wal.writer()
+            .append([(SeriesId(1), &labels("a"))], [(SeriesId(1), &[s(2)][..])])
+            .unwrap();
+        wal.close().unwrap();
+    }
+
+    let remaining = segment::list_wal_segments(dir.path()).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, WalSegmentId(2));
     assert_eq!(reopen(dir.path()).of(&labels("a")), [s(2)]);
+}
+
+#[test]
+fn prune_through_rotates_and_removes_fully_flushed_active_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (wal, _) = open(dir.path());
+        let lsn = wal
+            .writer()
+            .append([(SeriesId(1), &labels("a"))], [(SeriesId(1), &[s(1)][..])])
+            .unwrap();
+        wal.prune_through(lsn);
+        wal.close().unwrap();
+    }
+
+    let remaining = segment::list_wal_segments(dir.path()).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, WalSegmentId(2));
+    assert!(reopen(dir.path()).of(&labels("a")).is_empty());
+}
+
+#[test]
+fn prune_mid_segment_skips_checkpointed_records_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = WalConfig::new(dir.path());
+    cfg.flush_interval = Duration::from_secs(3600);
+    {
+        let wal = Wal::open(cfg, &mut Sink::default()).unwrap();
+        let w = wal.writer();
+        let first_lsn = w
+            .append([(SeriesId(1), &labels("a"))], [(SeriesId(1), &[s(1)][..])])
+            .unwrap();
+        w.append([(SeriesId(2), &labels("b"))], [(SeriesId(2), &[s(2)][..])])
+            .unwrap();
+        wal.prune_through(first_lsn);
+        wal.close().unwrap();
+    }
+
+    assert_eq!(segment::list_wal_segments(dir.path()).unwrap().len(), 1);
+
+    let (wal, sink) = open(dir.path());
+    assert!(sink.of(&labels("a")).is_empty());
+    assert_eq!(sink.of(&labels("b")), [s(2)]);
+    assert_eq!(wal.recovery().records, 1);
+    wal.close().unwrap();
 }
 
 #[test]
 fn close_writes_everything_and_rejects_later_appends() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = WalConfig::new(dir.path());
-    cfg.flush_interval = std::time::Duration::from_secs(3600); // only close can flush
-    let wal = Wal::open(cfg, &mut Sink::default(), Arc::default()).unwrap();
+    cfg.flush_interval = Duration::from_secs(3600); // only close can flush
+    let wal = Wal::open(cfg, &mut Sink::default()).unwrap();
     let w = wal.writer();
     w.append([(SeriesId(1), &labels("a"))], [(SeriesId(1), &[s(1)][..])])
         .unwrap();
@@ -228,21 +338,19 @@ fn oversized_record_is_rejected() {
         .append_samples([(SeriesId(1), &big[..])])
         .unwrap_err();
     assert!(matches!(err, AppendError::RecordTooLarge(_)));
+    wal.close().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn written_wait_does_not_depend_on_the_flush_timer() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = WalConfig::new(dir.path());
-    cfg.flush_interval = std::time::Duration::from_secs(3600);
-    let wal = Wal::open(cfg, &mut Sink::default(), Arc::default()).unwrap();
+    cfg.flush_interval = Duration::from_secs(3600);
+    let wal = Wal::open(cfg, &mut Sink::default()).unwrap();
     let w = wal.writer();
 
     let lsn = w.append_samples([(SeriesId(1), &[s(1)][..])]).unwrap();
-    let waited = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        w.wait(lsn, Durability::Written),
-    );
+    let waited = tokio::time::timeout(Duration::from_secs(5), w.wait(lsn, Durability::Written));
     assert!(waited.await.is_ok(), "a waiter must wake the flusher");
     assert!(w.written_lsn() >= lsn);
 
@@ -259,7 +367,7 @@ fn concurrent_appends_replay_completely() {
     let mut cfg = WalConfig::new(dir.path());
     cfg.segment_max_bytes = NonZeroU64::new(64 << 10).unwrap();
     cfg.flush_threshold = NonZeroUsize::new(8 << 10).unwrap();
-    let wal = Wal::open(cfg, &mut Sink::default(), Arc::default()).unwrap();
+    let wal = Wal::open(cfg, &mut Sink::default()).unwrap();
     let next = AtomicU64::new(1);
     let published: Vec<AtomicU64> = (0..32).map(|_| AtomicU64::new(0)).collect();
     let logged = AtomicU64::new(0);
@@ -306,4 +414,5 @@ fn concurrent_appends_replay_completely() {
             "samples on the wrong series"
         );
     }
+    wal.close().unwrap();
 }
