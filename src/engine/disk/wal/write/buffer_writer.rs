@@ -1,11 +1,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use super::super::{
-    Shared,
-    error::AppendError,
-    format::{codec::RecordEncoder, record::MAX_RECORD_BYTES},
-};
+use super::super::{Shared, error::AppendError, format::codec::RecordEncoder};
 use super::durability::{Durability, Lsn};
 use crate::model::{LabelSet, Sample, SeriesId};
 
@@ -35,11 +31,13 @@ impl WalWriter {
     {
         self.append_with(|enc| {
             for (id, labels) in series {
-                enc.series(id, labels);
+                enc.series(id, labels)?;
             }
             for (id, s) in samples {
-                enc.samples(id, s);
+                enc.samples(id, s)?;
             }
+
+            Ok(())
         })
     }
 
@@ -51,52 +49,48 @@ impl WalWriter {
     }
 
     pub async fn wait(&self, lsn: Lsn, level: Durability) {
-        self.shared.progress.wait(lsn, level).await
+        self.shared
+            .progress
+            .wait(lsn, level, || self.shared.buffer.notify_waiter())
+            .await
     }
 
     pub fn written_lsn(&self) -> Lsn {
         self.shared.progress.written()
     }
 
-    pub fn backlog_bytes(&self) -> u64 {
-        let written = self.shared.progress.written().0;
-        self.shared.buffer.end().0 - written
-    }
-
     pub(crate) fn metric_progress(&self) -> (usize, u64, u64, usize) {
-        let written = self.shared.progress.written().0;
+        let start = self.shared.start_lsn.0;
+        let written = self.shared.progress.written().0.saturating_sub(start);
         let (queued, appended) = self.shared.buffer.metric_progress();
         (
             queued,
-            appended,
+            appended.saturating_sub(start),
             written,
             self.shared.progress.waiter_count(),
         )
     }
 
-    fn append_with(&self, fill: impl FnOnce(&mut RecordEncoder<'_>)) -> Result<Lsn, AppendError> {
+    fn append_with(
+        &self,
+        fill: impl FnOnce(&mut RecordEncoder<'_>) -> Result<(), AppendError>,
+    ) -> Result<Lsn, AppendError> {
         SCRATCH.with_borrow_mut(|buf| {
             let mut enc = RecordEncoder::new(buf);
-            fill(&mut enc);
-            let (empty, payload_len) = enc.finish();
-
-            let result = if empty {
-                Ok(self.shared.buffer.end())
-            } else if payload_len > MAX_RECORD_BYTES as usize {
-                Err(AppendError::RecordTooLarge(payload_len))
-            } else {
-                self.shared.buffer.append(buf).map(|a| {
-                    if a.crossed_threshold {
-                        self.shared.progress.unpark_flusher();
-                    }
-                    a.lsn
-                })
+            let result = match fill(&mut enc) {
+                Err(error) => Err(error),
+                Ok(()) if enc.is_empty() => self.shared.buffer.check_open_end_lsn(),
+                Ok(()) => {
+                    enc.finish();
+                    self.shared.buffer.append(buf)
+                }
             };
 
             if buf.capacity() > SCRATCH_KEEP {
                 buf.clear();
                 buf.shrink_to(SCRATCH_KEEP);
             }
+
             result
         })
     }

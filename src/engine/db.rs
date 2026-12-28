@@ -52,8 +52,8 @@ pub(crate) struct DbShared {
 }
 
 pub struct Db {
-    shared: Arc<DbShared>,
     segment_flusher: SegmentFlusher,
+    shared: Arc<DbShared>,
 }
 
 impl Db {
@@ -82,13 +82,19 @@ impl Db {
             buffered_samples: 0,
         };
 
-        let wal = Wal::open(wal_config, &mut replay, Arc::clone(&metrics))?;
+        let wal = Wal::open_with_metrics(wal_config, Arc::clone(&metrics), &mut replay)?;
 
         metrics.set(Metric::ReplaySamples, replay.buffered_samples as u64);
+        metrics.set(
+            Metric::ReplayTruncated,
+            wal.recovery()
+                .truncated
+                .map_or(0, |tail| tail.dropped_bytes),
+        );
 
         let active_samples = AtomicUsize::new(replay.buffered_samples);
         let buffered_samples = AtomicUsize::new(replay.buffered_samples);
-        let replayed = wal.recovery().last_segment;
+        let replayed_end_lsn = (wal.recovery().segments > 0).then_some(wal.recovery().end_lsn);
         let wal_writer = wal.writer();
         let index = SharedIndex::from(index);
 
@@ -108,9 +114,9 @@ impl Db {
             max_buffer_samples: max_buffer_samples.get(),
         };
 
-        if let Some(last) = replayed {
+        if let Some(last_lsn) = replayed_end_lsn {
             db_shared.flush()?;
-            db_shared.wal.remove_through(last)?;
+            db_shared.wal.prune_through(last_lsn);
         }
 
         let shared = Arc::new(db_shared);
@@ -324,11 +330,13 @@ impl DbShared {
     }
 
     fn flush_to_disk(&self, disk: &mut SegmentStore) -> Result<(), DbError> {
-        let ticket = {
+        let flushed_lsn = {
             let mut generation = self.generation.write().unwrap();
-            let ticket = self.wal.mark_cut();
+
+            let flushed_lsn = self.wal.current_lsn();
             *generation += 1;
-            ticket
+
+            flushed_lsn
         };
 
         let mut taken = 0;
@@ -366,8 +374,7 @@ impl DbShared {
         self.buffered_samples.fetch_sub(taken, Ordering::Relaxed);
         self.metrics.add(Metric::Flushed, taken as u64);
 
-        let cut = self.wal.wait_cut(ticket);
-        self.wal.remove_through(cut)?;
+        self.wal.prune_through(flushed_lsn);
 
         Ok(())
     }

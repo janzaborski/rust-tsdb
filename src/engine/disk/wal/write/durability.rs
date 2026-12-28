@@ -69,12 +69,13 @@ impl Progress {
         self.written.send_if_modified(|w| advance(w, lsn));
     }
 
-    pub(super) async fn wait(&self, lsn: Lsn, level: Durability) {
+    pub(super) async fn wait(&self, lsn: Lsn, level: Durability, on_wait: impl FnOnce()) {
         if level == Durability::None || self.written() >= lsn {
             return;
         }
 
         let mut rx = self.written.subscribe();
+        on_wait();
         let _ = rx.wait_for(|&curr| curr >= lsn).await;
     }
 }

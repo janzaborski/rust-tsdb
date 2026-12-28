@@ -22,7 +22,6 @@ pub struct TruncatedTail {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClosedWalSegment {
-    pub id: WalSegmentId,
     pub path: PathBuf,
     pub end_lsn: Lsn,
 }
@@ -90,8 +89,8 @@ pub(crate) fn replay(
             }
         };
 
-        let header_len = WalSegmentHeader::ENCODED_LEN as u64;
-        let mut offset = header_len;
+        let mut offset = WalSegmentHeader::ENCODED_LEN as u64;
+        let mut seg_end_lsn = header.first_lsn;
 
         loop {
             let corrupt = |reason| WalError::Corrupt {
@@ -104,8 +103,13 @@ pub(crate) fn replay(
                 Ok(None) => break,
                 Ok(Some(kind)) => {
                     let record_len = (RecordHeader::ENCODED_LEN + payload_buf.len()) as u64;
-                    let record_end_lsn =
-                        Lsn(header.first_lsn.0 + (offset - header_len) + record_len);
+                    let record_end_lsn = seg_end_lsn.0.checked_add(record_len).map(Lsn).ok_or(
+                        WalError::Corrupt {
+                            segment_id: seg.id,
+                            offset: 0,
+                            reason: Corruption::InvalidHeader,
+                        },
+                    )?;
 
                     if record_end_lsn > checkpoint_lsn {
                         let record =
@@ -115,6 +119,7 @@ pub(crate) fn replay(
                     }
 
                     offset += record_len;
+                    seg_end_lsn = record_end_lsn;
                 }
                 Err(_) if Some(seg.id) == report.last_segment_id => {
                     drop(reader);
@@ -130,10 +135,8 @@ pub(crate) fn replay(
             }
         }
 
-        let seg_end_lsn = Lsn(header.first_lsn.0 + (offset - header_len));
         max_end_lsn = max_end_lsn.max(seg_end_lsn);
         closed_segments.push(ClosedWalSegment {
-            id: seg.id,
             path: seg.path.clone(),
             end_lsn: seg_end_lsn,
         });
