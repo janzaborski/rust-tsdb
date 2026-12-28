@@ -1,37 +1,53 @@
-use std::collections::{HashMap, HashSet};
+mod format;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use format::{
+    Block, BlockIndex, MAX_BLOCK_BYTES, read_block, read_segment, samples_in_range, write_segment,
+};
 
 use crate::engine::metrics::{EngineMetrics, Metric};
 use crate::engine::{Index, QueryContext, QueryError, Series, StorageError};
-use crate::model::{LabelSet, Sample, SeriesId, TimeRange};
+use crate::model::{Sample, SeriesId, TimeRange};
 
-const MAGIC: &[u8; 8] = b"MiNItsDB";
-
-#[derive(Serialize, Deserialize)]
-struct Segment {
-    series: Vec<DiskSeries>,
+struct SeriesSegment {
+    segment_idx: usize,
+    blocks: Vec<Block>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct DiskSeries {
-    labels: LabelSet,
-    samples: Vec<(u64, u64)>,
+fn overlapping_segments(
+    history: &[SeriesSegment],
+    range: TimeRange,
+) -> impl Iterator<Item = &SeriesSegment> {
+    let first = history.partition_point(|entry| entry.blocks.last().unwrap().end < range.start);
+    history[first..]
+        .iter()
+        .take_while(move |entry| entry.blocks[0].start <= range.end)
 }
 
-struct SegmentMeta {
-    path: PathBuf,
-    ranges: HashMap<SeriesId, (u64, u64)>,
+fn overlapping_blocks(blocks: &[Block], range: TimeRange) -> &[Block] {
+    let from = blocks.partition_point(|block| block.end < range.start);
+    let to = blocks.partition_point(|block| block.start <= range.end);
+    if from < to { &blocks[from..to] } else { &[] }
 }
+
+type SeriesBatch = (Arc<Series>, Vec<Sample>);
+type SeriesRead<'a> = (SeriesId, &'a [Block]);
+
+type ReadPlan<'a> = BTreeMap<usize, Vec<SeriesRead<'a>>>;
 
 pub struct SegmentStore {
     dir: PathBuf,
     _lock: File,
-    segments: Vec<SegmentMeta>,
+    segments: Vec<PathBuf>,
+    by_series: HashMap<SeriesId, Vec<SeriesSegment>>,
     next_number: u64,
     metrics: Arc<EngineMetrics>,
 }
@@ -42,86 +58,61 @@ impl SegmentStore {
         index: &mut Index,
         metrics: Arc<EngineMetrics>,
     ) -> Result<(Self, HashMap<SeriesId, u64>), StorageError> {
-        fs::create_dir_all(dir)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("LOCK"))?;
-        lock.try_lock().map_err(std::io::Error::other)?;
-
-        let mut files = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if let Some(raw_number) = name
-                .strip_prefix("segment-")
-                .and_then(|name| name.strip_suffix(".seg"))
-            {
-                let number = raw_number
-                    .parse::<u64>()
-                    .map_err(|_| StorageError::CorruptSegment(path.display().to_string()))?;
-                if name != format!("segment-{number:020}.seg") {
-                    return Err(StorageError::CorruptSegment(path.display().to_string()));
-                }
-                files.push((number, path));
-            }
-        }
-        files.sort_by_key(|(number, _)| *number);
-
-        let mut segments = Vec::new();
-        let mut latest = HashMap::new();
-        for (_, path) in &files {
-            let (segment, bytes) = read_segment(path)?;
-            metrics.add(Metric::Segments, 1);
-            metrics.add(Metric::SegmentBytes, bytes);
-            let ranges = index_segment(&segment, index, &mut latest, path)?;
-            segments.push(SegmentMeta {
-                path: path.clone(),
-                ranges,
-            });
-        }
-
+        let lock = lock_directory(dir)?;
+        let files = discover_segments(dir)?;
         let next_number = files
             .last()
             .map_or(Some(0), |(number, _)| number.checked_add(1))
             .ok_or_else(|| StorageError::CorruptSegment("segment number overflow".into()))?;
-        Ok((
-            Self {
-                dir: dir.to_path_buf(),
-                _lock: lock,
-                segments,
-                next_number,
-                metrics,
-            },
-            latest,
-        ))
+        let mut store = Self {
+            dir: dir.to_path_buf(),
+            _lock: lock,
+            segments: Vec::with_capacity(files.len()),
+            by_series: HashMap::new(),
+            next_number,
+            metrics,
+        };
+        let mut latest = HashMap::new();
+        for (_, path) in files {
+            let (blocks, bytes) = read_segment(&path, index, &mut latest)?;
+            store.register_segment(path, blocks, bytes);
+        }
+        Ok((store, latest))
+    }
+
+    fn register_segment(&mut self, path: PathBuf, index: BlockIndex, bytes: u64) {
+        let segment_idx = self.segments.len();
+        self.segments.push(path);
+        for (id, blocks) in index {
+            self.by_series.entry(id).or_default().push(SeriesSegment {
+                segment_idx,
+                blocks,
+            });
+        }
+        self.metrics.add(Metric::Segments, 1);
+        self.metrics.add(Metric::SegmentBytes, bytes);
     }
 
     pub fn flush(&mut self, series: &[(Arc<Series>, Vec<Sample>)]) -> Result<(), StorageError> {
         if series.is_empty() {
             return Ok(());
         }
-        let mut entries: Vec<_> = series.iter().collect();
-        entries.sort_by_key(|(series, _)| series.id);
-        let segment = Segment {
-            series: entries
-                .iter()
-                .map(|(series, samples)| DiskSeries {
-                    labels: LabelSet::clone(&series.labels),
-                    samples: samples
-                        .iter()
-                        .map(|sample| (sample.timestamp, sample.value.to_bits()))
-                        .collect(),
-                })
-                .collect(),
-        };
-        let bytes = serde_json::to_vec(&segment)?;
+        let entries = prepare_entries(series)?;
         let number = self.next_number;
-        let base = format!("segment-{number:020}");
+        let (final_path, blocks, bytes_written) = self.commit_segment(&entries)?;
+        self.register_segment(final_path, blocks, bytes_written);
+        self.next_number = number
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptSegment("segment number overflow".into()))?;
+        self.metrics.add(Metric::SegmentWrittenBytes, bytes_written);
+        Ok(())
+    }
+
+    fn commit_segment(
+        &self,
+        entries: &[&SeriesBatch],
+    ) -> Result<(PathBuf, BlockIndex, u64), StorageError> {
+        let base = format!("segment-{:020}", self.next_number);
         let temporary = self.dir.join(format!("{base}.tmp"));
         let final_path = self.dir.join(format!("{base}.seg"));
         let mut file = OpenOptions::new()
@@ -129,120 +120,148 @@ impl SegmentStore {
             .create(true)
             .truncate(true)
             .open(&temporary)?;
-        file.write_all(MAGIC)?;
-        file.write_all(&(bytes.len() as u64).to_le_bytes())?;
-        file.write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
-        file.write_all(&bytes)?;
+        let (blocks, bytes_written) = write_segment(&mut file, entries)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, &final_path)?;
         File::open(&self.dir)?.sync_all()?;
+        Ok((final_path, blocks, bytes_written))
+    }
 
-        let ranges = entries
-            .iter()
-            .map(|(series, samples)| {
-                let first = samples.first().expect("nonempty series").timestamp;
-                let last = samples.last().expect("nonempty series").timestamp;
-                (series.id, (first, last))
-            })
-            .collect();
-        self.segments.push(SegmentMeta {
-            path: final_path,
-            ranges,
-        });
-        self.next_number = number
-            .checked_add(1)
-            .ok_or_else(|| StorageError::CorruptSegment("segment number overflow".into()))?;
-        let bytes_written = bytes.len() as u64 + 20;
-        self.metrics.add(Metric::Segments, 1);
-        self.metrics.add(Metric::SegmentBytes, bytes_written);
-        self.metrics.add(Metric::SegmentWrittenBytes, bytes_written);
-        Ok(())
+    fn plan_reads(
+        &self,
+        ids: &[SeriesId],
+        range: TimeRange,
+        query_context: &QueryContext,
+    ) -> Result<ReadPlan<'_>, QueryError> {
+        let mut reads = ReadPlan::new();
+        for (step, id) in ids.iter().enumerate() {
+            if step.is_multiple_of(256) {
+                query_context.check_cancelled()?;
+            }
+            let Some(history) = self.by_series.get(id) else {
+                continue;
+            };
+            for entry in overlapping_segments(history, range) {
+                query_context.check_cancelled()?;
+                let blocks = overlapping_blocks(&entry.blocks, range);
+                if !blocks.is_empty() {
+                    reads
+                        .entry(entry.segment_idx)
+                        .or_default()
+                        .push((*id, blocks));
+                }
+            }
+        }
+        Ok(reads)
     }
 
     pub fn read(
         &self,
         ids: &[SeriesId],
-        labels: &HashMap<LabelSet, SeriesId>,
         range: TimeRange,
         query_context: &QueryContext,
     ) -> Result<HashMap<SeriesId, Vec<Sample>>, QueryError> {
-        let requested: HashSet<_> = ids.iter().copied().collect();
         let mut result: HashMap<SeriesId, Vec<Sample>> = HashMap::new();
-        for meta in &self.segments {
-            if !meta.ranges.iter().any(|(id, (start, end))| {
-                requested.contains(id) && *start <= range.end && *end >= range.start
-            }) {
-                continue;
-            }
-
+        let mut buffer = [0; MAX_BLOCK_BYTES];
+        for (segment_idx, reads) in self.plan_reads(ids, range, query_context)? {
             query_context.check_cancelled()?;
-            let (segment, bytes) = read_segment(&meta.path)?;
-            self.metrics.add(Metric::SegmentReads, 1);
-            self.metrics.add(Metric::SegmentReadBytes, bytes);
-            for (step_idx, series) in segment.series.into_iter().enumerate() {
-                if step_idx.is_multiple_of(256) {
-                    query_context.check_cancelled()?;
-                }
-
-                if let Some(id) = labels.get(&series.labels)
-                    && requested.contains(id)
-                {
-                    let from = series.samples.partition_point(|(t, _)| *t < range.start);
-                    let to = series.samples.partition_point(|(t, _)| *t <= range.end);
-                    let samples = &series.samples[from..to];
-                    query_context.add_loaded_samples(samples.len())?;
-                    result.entry(*id).or_default().extend(
-                        samples
-                            .iter()
-                            .map(|&(timestamp, bits)| Sample::new(timestamp, f64::from_bits(bits))),
-                    );
-                }
-            }
+            self.read_from_segment(
+                &self.segments[segment_idx],
+                reads,
+                range,
+                query_context,
+                &mut buffer,
+                &mut result,
+            )?;
         }
         Ok(result)
     }
+
+    fn read_from_segment(
+        &self,
+        path: &Path,
+        mut reads: Vec<SeriesRead<'_>>,
+        range: TimeRange,
+        query_context: &QueryContext,
+        buffer: &mut [u8; MAX_BLOCK_BYTES],
+        result: &mut HashMap<SeriesId, Vec<Sample>>,
+    ) -> Result<(), QueryError> {
+        reads.sort_unstable_by_key(|(_, blocks)| blocks[0].offset);
+        let mut file = File::open(path).map_err(StorageError::from)?;
+        self.metrics.add(Metric::SegmentReads, 1);
+        let mut position = 0;
+        for (id, blocks) in reads {
+            for block in blocks {
+                query_context.check_cancelled()?;
+                if position != block.offset {
+                    file.seek(SeekFrom::Start(block.offset))
+                        .map_err(StorageError::from)?;
+                }
+                let data = read_block(&mut file, path, block, buffer)?;
+                let bytes = size_of_val(data) as u64;
+                self.metrics.add(Metric::SegmentReadBytes, bytes);
+                position = block.offset + bytes;
+
+                let samples = samples_in_range(data, range);
+                query_context.add_loaded_samples(samples.len())?;
+                result
+                    .entry(id)
+                    .or_default()
+                    .extend(samples.iter().map(format::decode_sample));
+            }
+        }
+        Ok(())
+    }
 }
 
-fn read_segment(path: &Path) -> Result<(Segment, u64), StorageError> {
-    let mut bytes = Vec::new();
-    File::open(path)?.read_to_end(&mut bytes)?;
-    if bytes.len() < 20 || &bytes[..8] != MAGIC {
-        return Err(StorageError::CorruptSegment(path.display().to_string()));
-    }
-    let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    let checksum = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
-    let payload = &bytes[20..];
-    if len != payload.len() as u64 || checksum != crc32fast::hash(payload) {
-        return Err(StorageError::CorruptSegment(path.display().to_string()));
-    }
-    serde_json::from_slice(payload)
-        .map(|segment| (segment, bytes.len() as u64))
-        .map_err(|_| StorageError::CorruptSegment(path.display().to_string()))
+fn lock_directory(dir: &Path) -> Result<File, StorageError> {
+    fs::create_dir_all(dir)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("LOCK"))?;
+    lock.try_lock().map_err(std::io::Error::other)?;
+    Ok(lock)
 }
 
-fn index_segment(
-    segment: &Segment,
-    index: &mut Index,
-    latest: &mut HashMap<SeriesId, u64>,
-    path: &Path,
-) -> Result<HashMap<SeriesId, (u64, u64)>, StorageError> {
-    let mut ranges = HashMap::new();
-    for series in &segment.series {
-        let Some(&(first, _)) = series.samples.first() else {
-            return Err(StorageError::CorruptSegment(path.display().to_string()));
+fn discover_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, StorageError> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
         };
-        if series.samples.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            return Err(StorageError::CorruptSegment(path.display().to_string()));
-        }
-        let id = index.encode(&series.labels).id;
-        let last = series.samples.last().unwrap().0;
-        if latest.get(&id).is_some_and(|previous| first <= *previous)
-            || ranges.insert(id, (first, last)).is_some()
+        if let Some(raw_number) = name
+            .strip_prefix("segment-")
+            .and_then(|name| name.strip_suffix(".seg"))
         {
-            return Err(StorageError::CorruptSegment(path.display().to_string()));
+            let number = raw_number
+                .parse::<u64>()
+                .map_err(|_| StorageError::CorruptSegment(path.display().to_string()))?;
+            if name != format!("segment-{number:020}.seg") {
+                return Err(StorageError::CorruptSegment(path.display().to_string()));
+            }
+            files.push((number, path));
         }
-        latest.insert(id, last);
     }
-    Ok(ranges)
+    files.sort_by_key(|(number, _)| *number);
+    Ok(files)
+}
+
+fn prepare_entries(series: &[SeriesBatch]) -> Result<Vec<&SeriesBatch>, StorageError> {
+    let mut entries: Vec<_> = series.iter().collect();
+    entries.sort_by_key(|(series, _)| series.id);
+    if entries.iter().any(|(_, samples)| samples.is_empty())
+        || entries.windows(2).any(|pair| pair[0].0.id == pair[1].0.id)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty or duplicate series in segment",
+        )
+        .into());
+    }
+    Ok(entries)
 }

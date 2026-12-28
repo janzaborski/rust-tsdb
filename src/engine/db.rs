@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -451,12 +451,7 @@ impl DbShared {
 
         let series = self.index.series(matchers);
         let ids: Vec<SeriesId> = series.iter().map(|s| s.id).collect();
-        let labels: HashMap<LabelSet, SeriesId> = series
-            .iter()
-            .map(|s| (LabelSet::clone(&s.labels), s.id))
-            .collect();
-
-        let mut disk_samples = disk.read(&ids, &labels, range, query_context)?;
+        let mut disk_samples = disk.read(&ids, range, query_context)?;
         let mut out = Vec::with_capacity(series.len());
 
         for (step_idx, series) in series.into_iter().enumerate() {
