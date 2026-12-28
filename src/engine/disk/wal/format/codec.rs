@@ -8,7 +8,12 @@ const SAMPLE_ENCODED_LEN: usize = size_of::<u64>() + size_of::<f64>();
 const LABEL_OFFSET_LEN: usize = 2 * size_of::<u32>();
 const COUNTS_LEN: usize = size_of::<u32>() + size_of::<u32>();
 
-fn encode_labels(labels: &LabelSet, out: &mut Vec<u8>) {
+pub(crate) fn encoded_label_len(labels: &LabelSet) -> usize {
+    let (data, offsets) = labels.raw_parts();
+    2 * size_of::<u32>() + offsets.len().saturating_mul(LABEL_OFFSET_LEN) + data.len()
+}
+
+pub(crate) fn encode_labels(labels: &LabelSet, out: &mut Vec<u8>) {
     let (data, offsets) = labels.raw_parts();
 
     put_u32(out, offsets.len() as u32);
@@ -23,7 +28,7 @@ fn encode_labels(labels: &LabelSet, out: &mut Vec<u8>) {
     out.extend_from_slice(data);
 }
 
-fn decode_labels(reader: &mut Reader<'_>) -> Result<LabelSet, CodecError> {
+pub(crate) fn decode_labels(reader: &mut Reader<'_>) -> Result<LabelSet, CodecError> {
     let offset_count = reader.read_u32()? as usize;
     let data_len = reader.read_u32()? as usize;
 
@@ -75,11 +80,7 @@ impl<'a> RecordEncoder<'a> {
     }
 
     pub fn series(&mut self, id: SeriesId, labels: &LabelSet) -> Result<(), AppendError> {
-        let (data, offsets) = labels.raw_parts();
-        let needed = size_of::<u64>()
-            + 2 * size_of::<u32>()
-            + offsets.len().saturating_mul(LABEL_OFFSET_LEN)
-            + data.len();
+        let needed = size_of::<u64>() + encoded_label_len(labels);
         self.check_size(needed)?;
 
         self.series += 1;
@@ -184,13 +185,13 @@ pub fn decode(kind: RecordKind, payload: &[u8]) -> Result<WalRecord, CodecError>
     Ok(WalRecord { series, samples })
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
@@ -204,13 +205,13 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn read_u32(&mut self) -> Result<u32, CodecError> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32, CodecError> {
         Ok(u32::from_le_bytes(
             self.take(size_of::<u32>())?.try_into().expect("4 bytes"),
         ))
     }
 
-    fn read_u64(&mut self) -> Result<u64, CodecError> {
+    pub(crate) fn read_u64(&mut self) -> Result<u64, CodecError> {
         Ok(u64::from_le_bytes(
             self.take(size_of::<u64>())?.try_into().expect("8 bytes"),
         ))
@@ -222,11 +223,11 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.pos >= self.buf.len()
     }
 
-    fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.buf.len() - self.pos
     }
 }
