@@ -298,3 +298,85 @@ fn open_checks_timestamps_even_with_valid_checksums() {
         Err(StorageError::CorruptSegment(_))
     ));
 }
+
+#[test]
+fn discovery_rejects_malformed_committed_names_and_ignores_temporary_files() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("segment-bad.tmp"), b"unfinished").unwrap();
+    fs::write(segment_path(dir.path(), 12), GOLDEN).unwrap();
+    fs::write(segment_path(dir.path(), 2), GOLDEN).unwrap();
+    assert_eq!(
+        discover_segments(dir.path()).unwrap(),
+        [
+            (2, segment_path(dir.path(), 2)),
+            (12, segment_path(dir.path(), 12))
+        ]
+    );
+    for name in [
+        "segment-bad.seg",
+        "segment-4.seg",
+        "segment-18446744073709551616.seg",
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, GOLDEN).unwrap();
+        assert!(matches!(
+            discover_segments(dir.path()),
+            Err(StorageError::CorruptSegment(reason)) if reason == path.display().to_string()
+        ));
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn empty_and_invalid_batches_do_not_publish_a_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = Index::new();
+    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let series = index.encode(&LabelSet::from_pairs([]).unwrap());
+    store.flush(&[]).unwrap();
+    for batch in [
+        vec![(series.clone(), Vec::new())],
+        vec![(series.clone(), samples(1)), (series.clone(), samples(2))],
+    ] {
+        assert!(matches!(
+            store.flush(&batch),
+            Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+                && e.to_string() == "empty or duplicate series in segment"
+        ));
+    }
+    assert!(store.segments.is_empty());
+    assert_eq!(store.next_number, 0);
+    assert!(!segment_path(dir.path(), 0).with_extension("tmp").exists());
+    assert!(!segment_path(dir.path(), 0).exists());
+}
+
+#[test]
+fn inclusive_queries_distinguish_gaps_within_and_between_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = Index::new();
+    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let series = index.encode(&LabelSet::from_pairs([]).unwrap());
+    let ids = [series.id];
+    let data = (0..1025).map(|t| Sample::new(2 * t, 1.0)).collect();
+    store.flush(&[(series, data)]).unwrap();
+
+    // A block spans the gap at 1, so the query verifies it and returns an empty series.
+    let inside = store
+        .read(&ids, TimeRange::new(1, 1), &context(0, false))
+        .unwrap();
+    assert!(inside[&ids[0]].is_empty());
+
+    // The gap at 2047 falls between two blocks, so there is no series to read.
+    let between = store
+        .read(&ids, TimeRange::new(2047, 2047), &context(0, false))
+        .unwrap();
+    assert!(between.is_empty());
+
+    let both = store
+        .read(&ids, TimeRange::new(2046, 2048), &context(2, false))
+        .unwrap();
+    assert_eq!(
+        both[&ids[0]],
+        [Sample::new(2046, 1.0), Sample::new(2048, 1.0)]
+    );
+}
