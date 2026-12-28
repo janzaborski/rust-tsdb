@@ -15,6 +15,8 @@ const MAGIC: &[u8; 8] = b"tsdb67\0\0";
 const VERSION: u32 = 1;
 const HEADER_LEN: usize = 28;
 const HEADER_PREFIX_LEN: usize = HEADER_LEN - size_of::<u32>();
+// Bound the directory allocation before we can verify its checksum.
+const MAX_DIRECTORY_BYTES: usize = 128 * 1024 * 1024;
 const DESCRIPTOR_LEN: usize = 32;
 const MAX_SAMPLES: usize = 1024;
 const SAMPLE_BYTES: usize = 16;
@@ -65,7 +67,7 @@ pub(super) fn write_segment(
     file: &mut File,
     entries: &[&SeriesBatch],
 ) -> io::Result<(BlockIndex, u64)> {
-    let directory_len = directory_size(entries);
+    let directory_len = directory_size(entries)?;
     let mut writer = SegmentWriter::new(file, directory_len)?;
     let mut index = BlockIndex::with_capacity(entries.len());
     for (series, samples) in entries {
@@ -76,15 +78,18 @@ pub(super) fn write_segment(
     Ok((index, bytes))
 }
 
-fn directory_size(entries: &[&SeriesBatch]) -> usize {
-    entries
-        .iter()
-        .map(|(series, samples)| {
-            encoded_label_len(&series.labels)
-                + size_of::<u32>()
-                + samples.len().div_ceil(MAX_SAMPLES) * DESCRIPTOR_LEN
-        })
-        .sum()
+fn directory_size(entries: &[&SeriesBatch]) -> io::Result<usize> {
+    let mut len = 0usize;
+    for (series, samples) in entries {
+        let descriptors = samples.len().div_ceil(MAX_SAMPLES) * DESCRIPTOR_LEN;
+        len = len
+            .saturating_add(encoded_label_len(&series.labels))
+            .saturating_add(size_of::<u32>() + descriptors);
+        if len > MAX_DIRECTORY_BYTES {
+            return Err(io::Error::other("segment directory too large"));
+        }
+    }
+    Ok(len)
 }
 
 struct SegmentWriter<'a> {
@@ -191,10 +196,12 @@ impl Header {
         if count == 0 || len > file_len - HEADER_LEN as u64 {
             return Err(corrupt(path, "invalid series count or directory length"));
         }
-        let len = usize::try_from(len).map_err(|_| corrupt(path, "directory too large"))?;
+        if len > MAX_DIRECTORY_BYTES as u64 {
+            return Err(corrupt(path, "directory too large"));
+        }
         Ok(Self {
             series_count: count,
-            directory_len: len,
+            directory_len: len as usize,
             checksum,
         })
     }
@@ -346,4 +353,38 @@ pub(super) fn decode_sample(bytes: &[u8; SAMPLE_BYTES]) -> Sample {
         timestamp(bytes),
         f64::from_le_bytes(bytes[8..].try_into().unwrap()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_limits_directory_size_before_allocation() {
+        let mut header = [0; HEADER_LEN];
+        header[..8].copy_from_slice(MAGIC);
+        header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        header[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let decode = |len: u64| {
+            let mut data = header;
+            data[16..24].copy_from_slice(&len.to_le_bytes());
+            let file_len = HEADER_LEN as u64 + len + SAMPLE_BYTES as u64;
+            Header::decode(&data, Path::new("segment.seg"), file_len)
+        };
+        let limit = MAX_DIRECTORY_BYTES as u64;
+        assert!(decode(limit).is_ok());
+        assert!(matches!(
+            decode(limit + 1),
+            Err(StorageError::CorruptSegment(reason)) if reason.contains("directory too large")
+        ));
+    }
+
+    #[test]
+    fn writer_rejects_oversized_directory_during_sizing() {
+        let value = "x".repeat(32 * 1024);
+        let labels = LabelSet::from_pairs([("host", &value[..])]).unwrap();
+        let batch = (Index::new().encode(&labels), vec![Sample::new(1, 1.0)]);
+        let entries = vec![&batch; MAX_DIRECTORY_BYTES / value.len()];
+        assert!(directory_size(&entries).is_err());
+    }
 }
