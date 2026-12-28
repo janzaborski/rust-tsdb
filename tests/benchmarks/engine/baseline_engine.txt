@@ -1,0 +1,27 @@
+
+running 4 tests
+test engine_benchmarks::flush_query::bench_flush_and_query ... bench=db_flush samples=100000 median_ms=15.6 median_samples_s=6427494 range=[6199146..6833791]
+bench=db_query_mem queries_s=9367.3 p50_us=90.1 p95_us=94.3 p99_us=103.2
+bench=db_query_disk queries_s=120.0 p50_us=8313.2 p95_us=8540.9 p99_us=8616.0
+bench=db_query_mixed queries_s=161.2 p50_us=6181.6 p95_us=6285.5 p99_us=6329.0
+ok
+test engine_benchmarks::http::bench_http ... bench=http_remote_write batch_series=100 reqs_s=27116.1 samples_s=2711613 p50_us=36.4 p95_us=39.5 p99_us=45.1
+bench=http_query_instant queries_s=160.0 p50_us=6246.6 p95_us=6362.9 p99_us=6417.1
+bench=http_query_range queries_s=143.5 p50_us=6954.4 p95_us=7067.6 p99_us=7173.0
+bench=http_query_window queries_s=143.7 p50_us=6961.3 p95_us=7073.1 p99_us=7132.6
+ok
+test engine_benchmarks::wal::bench_wal ... bench=wal_append_1w median_recs_s=2830009 recs_range=[2617690..2875347] median_mb_s=7602.8 mb_range=[7032.4..7724.6]
+bench=wal_append_8w median_recs_s=2810545 recs_range=[2675489..2867928] median_mb_s=7550.5 mb_range=[7187.7..7704.7]
+bench=wal_written_latency_1t p50_us=263.4 p95_us=266.2 p99_us=281.7 p999_us=291.0 mean_us=260.7
+bench=wal_written_latency_8t p50_us=264.6 p95_us=288.2 p99_us=295.1 p999_us=304.6 mean_us=265.2
+bench=wal_replay bytes=5869527 median_mb_s=495.3 range=[490.1..497.5]
+ok
+test engine_benchmarks::write::bench_db_write ... bench=db_write_hot_1w batch_series=100 median_samples_s=8300895 range=[8274365..8307129]
+bench=db_write_hot_8w batch_series=100 median_samples_s=26680257 range=[26175470..26840347]
+bench=db_write_cold_1w batch_series=100 median_series_s=2109594 range=[1601954..2142741]
+bench=db_write_cold_8w batch_series=100 median_series_s=678856 range=[640846..693935]
+bench=db_write_hot_latency batch_series=100 p50_us=8.4 p95_us=9.1 p99_us=12.4 p999_us=30.6 mean_us=8.6
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.96s
+
