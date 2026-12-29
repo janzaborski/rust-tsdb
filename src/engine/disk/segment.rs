@@ -3,7 +3,7 @@ mod format;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use crate::model::{Sample, SeriesId, TimeRange};
 struct SegmentMeta {
     path: PathBuf,
     bytes: u64,
-    max_timestamp: u64,
+    series_ids: Box<[SeriesId]>,
 }
 
 struct SeriesSegment {
@@ -53,6 +53,8 @@ pub struct SegmentStore {
     dir: PathBuf,
     _lock: File,
     segments: HashMap<u64, SegmentMeta>,
+    // (maximum sample timestamp, segment number). Flush order can differ from sample time.
+    by_max_timestamp: BTreeSet<(u64, u64)>,
     pending_dir_sync: bool,
     by_series: HashMap<SeriesId, Vec<SeriesSegment>>,
     next_number: u64,
@@ -75,6 +77,7 @@ impl SegmentStore {
             dir: dir.to_path_buf(),
             _lock: lock,
             segments: HashMap::with_capacity(files.len()),
+            by_max_timestamp: BTreeSet::new(),
             pending_dir_sync: false,
             by_series: HashMap::new(),
             next_number,
@@ -90,19 +93,22 @@ impl SegmentStore {
 
     fn register_segment(&mut self, number: u64, path: PathBuf, index: BlockIndex, bytes: u64) {
         let mut max_timestamp = 0;
+        let mut series_ids = Vec::with_capacity(index.len());
         for (id, blocks) in index {
             max_timestamp = max_timestamp.max(blocks.last().unwrap().end);
+            series_ids.push(id);
             self.by_series.entry(id).or_default().push(SeriesSegment {
                 segment_number: number,
                 blocks,
             });
         }
+        self.by_max_timestamp.insert((max_timestamp, number));
         self.segments.insert(
             number,
             SegmentMeta {
                 path,
                 bytes,
-                max_timestamp,
+                series_ids: series_ids.into_boxed_slice(),
             },
         );
         self.metrics.add(Metric::Segments, 1);
@@ -110,27 +116,34 @@ impl SegmentStore {
     }
 
     pub(crate) fn expire_before(&mut self, cutoff: u64) {
-        let before = self.segments.len();
+        let mut removed = Vec::new();
         let mut deleted_bytes = 0;
-        self.segments.retain(|_, segment| {
-            if segment.max_timestamp >= cutoff {
-                return true;
-            }
+        let mut affected = HashSet::new();
+        for &(timestamp, number) in self.by_max_timestamp.range(..(cutoff, 0)) {
+            let segment = &self.segments[&number];
             if let Err(error) = fs::remove_file(&segment.path) {
                 tracing::warn!(%error, path = %segment.path.display(), "retention could not delete segment");
                 self.metrics.add(Metric::RetentionErrors, 1);
-                return true;
+                continue;
             }
             deleted_bytes += segment.bytes;
-            false
-        });
+            affected.extend(segment.series_ids.iter().copied());
+            removed.push((timestamp, number));
+        }
 
-        let deleted = (before - self.segments.len()) as u64;
+        let deleted = removed.len() as u64;
         if deleted > 0 {
-            self.by_series.retain(|_, history| {
+            for key in removed {
+                self.by_max_timestamp.remove(&key);
+                self.segments.remove(&key.1);
+            }
+            for id in affected {
+                let history = self.by_series.get_mut(&id).unwrap();
                 history.retain(|entry| self.segments.contains_key(&entry.segment_number));
-                !history.is_empty()
-            });
+                if history.is_empty() {
+                    self.by_series.remove(&id);
+                }
+            }
             self.metrics
                 .set(Metric::Segments, self.segments.len() as u64);
             self.metrics.subtract(Metric::SegmentBytes, deleted_bytes);

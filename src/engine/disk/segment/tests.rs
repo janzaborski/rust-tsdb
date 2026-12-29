@@ -253,6 +253,28 @@ fn retention_removes_sparse_segments_by_sample_time_and_preserves_read_order() {
 }
 
 #[test]
+fn retention_expires_tied_segments_together_and_keeps_the_cutoff_inclusive() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = Index::new();
+    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let a = index.encode(&LabelSet::from_pairs([("host", "a")]).unwrap());
+    let b = index.encode(&LabelSet::from_pairs([("host", "b")]).unwrap());
+    let batch = |series: &Arc<Series>, t| (Arc::clone(series), vec![Sample::new(t, 1.0)]);
+    store.flush(&[batch(&a, 10)]).unwrap();
+    store.flush(&[batch(&b, 10)]).unwrap();
+    store.flush(&[batch(&a, 11)]).unwrap();
+
+    store.expire_before(10);
+    assert_eq!(store.segments.len(), 3);
+    store.expire_before(11);
+    assert_eq!(store.by_max_timestamp, BTreeSet::from([(11, 2)]));
+    assert_eq!(store.segments.len(), 1);
+    assert!(!store.by_series.contains_key(&b.id));
+    assert_eq!(store.by_series[&a.id].len(), 1);
+    assert_eq!(store.by_series[&a.id][0].segment_number, 2);
+}
+
+#[test]
 fn retention_retries_failed_deletions_and_preserves_surviving_reads() {
     let dir = tempfile::tempdir().unwrap();
     let mut index = Index::new();
@@ -268,6 +290,7 @@ fn retention_retries_failed_deletions_and_preserves_surviving_reads() {
     fs::rename(&path, &saved).unwrap();
     fs::create_dir(&path).unwrap();
     store.expire_before(21);
+    assert_eq!(store.by_max_timestamp, BTreeSet::from([(10, 0)]));
     assert_eq!(store.by_series[&series.id].len(), 1);
     assert_eq!(store.by_series[&series.id][0].segment_number, 0);
     assert!(!segment_path(dir.path(), 1).exists());
@@ -281,6 +304,7 @@ fn retention_retries_failed_deletions_and_preserves_surviving_reads() {
     let original_dir = store.dir.clone();
     store.dir = dir.path().join("missing");
     store.expire_before(21);
+    assert!(store.by_max_timestamp.is_empty());
     assert!(store.segments.is_empty());
     assert!(store.by_series.is_empty());
     assert!(!path.exists());
