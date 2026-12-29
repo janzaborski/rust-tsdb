@@ -206,6 +206,90 @@ fn sparse_series_use_only_matching_files_before_and_after_restart() {
     check(&store, &index);
 }
 
+#[test]
+fn retention_removes_sparse_segments_by_sample_time_and_preserves_read_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = Index::new();
+    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let labels = LabelSet::from_pairs([("host", "a")]).unwrap();
+    let a = index.encode(&labels);
+    let b = index.encode(&LabelSet::from_pairs([("host", "b")]).unwrap());
+    let batch = |series: &Arc<Series>, t| (Arc::clone(series), vec![Sample::new(t, t as f64)]);
+    store.flush(&[batch(&a, 100), batch(&b, 10)]).unwrap();
+    store.flush(&[batch(&b, 20)]).unwrap();
+    store.flush(&[batch(&a, 200)]).unwrap();
+    store.flush(&[batch(&b, 30)]).unwrap();
+    store.expire_before(100);
+    for number in [0, 2] {
+        assert!(segment_path(dir.path(), number).exists());
+    }
+    for number in [1, 3] {
+        assert!(!segment_path(dir.path(), number).exists());
+    }
+    store.flush(&[batch(&a, 300)]).unwrap();
+    assert!(segment_path(dir.path(), 4).exists());
+
+    let check = |store: &SegmentStore, id| {
+        let rows = store
+            .read(&[id], TimeRange::new(0, 300), &context(3, false))
+            .unwrap();
+        assert_eq!(
+            rows[&id].iter().map(|s| s.timestamp).collect::<Vec<_>>(),
+            [100, 200, 300]
+        );
+    };
+    check(&store, a.id);
+    drop(store);
+    let mut index = Index::new();
+    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    check(&store, index.id_for(&labels).unwrap());
+    store.expire_before(300);
+    assert_eq!(store.segments.len(), 1);
+    store.expire_before(301);
+    assert!(store.segments.is_empty());
+    assert!(store.by_series.is_empty());
+    store.flush(&[batch(&a, 400)]).unwrap();
+    assert!(segment_path(dir.path(), 5).exists());
+}
+
+#[test]
+fn retention_retries_failed_deletions_and_preserves_surviving_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = Index::new();
+    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let series = index.encode(&LabelSet::from_pairs([]).unwrap());
+    for t in [10, 20] {
+        store
+            .flush(&[(series.clone(), vec![Sample::new(t, 1.0)])])
+            .unwrap();
+    }
+    let path = segment_path(dir.path(), 0);
+    let saved = dir.path().join("saved");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    store.expire_before(21);
+    assert_eq!(store.by_series[&series.id].len(), 1);
+    assert_eq!(store.by_series[&series.id][0].segment_number, 0);
+    assert!(!segment_path(dir.path(), 1).exists());
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&saved, &path).unwrap();
+    let rows = store
+        .read(&[series.id], TimeRange::new(0, 20), &context(1, false))
+        .unwrap();
+    assert_eq!(rows[&series.id], [Sample::new(10, 1.0)]);
+    // Break the directory sync after the last removal, then retry with no files left.
+    let original_dir = store.dir.clone();
+    store.dir = dir.path().join("missing");
+    store.expire_before(21);
+    assert!(store.segments.is_empty());
+    assert!(store.by_series.is_empty());
+    assert!(!path.exists());
+    assert!(store.pending_dir_sync);
+    store.dir = original_dir;
+    store.expire_before(21);
+    assert!(!store.pending_dir_sync);
+}
+
 fn assert_corrupt(data: &[u8]) {
     let dir = tempfile::tempdir().unwrap();
     let path = segment_path(dir.path(), 0);

@@ -18,6 +18,7 @@ pub struct DbConfig {
     pub(crate) buffer_flush_threshold_samples: NonZeroUsize,
     pub(crate) durability: Durability,
     pub(crate) segment_flush_interval: Duration,
+    pub(crate) retention: Option<Duration>,
     pub(crate) max_buffer_samples: NonZeroUsize,
 }
 
@@ -37,6 +38,7 @@ impl DbConfig {
                 buffer_flush_threshold_samples: DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES,
                 durability: DEFAULT_DURABILITY,
                 segment_flush_interval: DEFAULT_SEGMENT_FLUSH_INTERVAL,
+                retention: None,
                 max_buffer_samples: DEFAULT_MAX_BUFFER_SAMPLES,
             },
         }
@@ -71,6 +73,13 @@ impl DbConfigBuilder {
         self
     }
 
+    /// Hide samples older than this duration and delete fully expired segments.
+    /// Defaults to keeping all samples.
+    pub fn retention(mut self, retention: Duration) -> Self {
+        self.db_config.retention = Some(retention);
+        self
+    }
+
     pub fn max_buffer_samples(mut self, max_buffer_samples: NonZeroUsize) -> Self {
         self.db_config.max_buffer_samples = max_buffer_samples;
         self
@@ -80,8 +89,18 @@ impl DbConfigBuilder {
         let DbConfig {
             buffer_flush_threshold_samples,
             max_buffer_samples,
+            retention,
             ..
         } = self.db_config;
+        if let Some(duration) = retention
+            && (duration.is_zero()
+                || !duration.subsec_nanos().is_multiple_of(1_000_000)
+                || u64::try_from(duration.as_millis()).is_err())
+        {
+            return Err(DbError::Config(
+                "retention must be a positive whole number of milliseconds fitting in u64".into(),
+            ));
+        }
         if max_buffer_samples < buffer_flush_threshold_samples {
             return Err(DbError::Config(format!(
                 "max_buffer_samples ({max_buffer_samples}) must not be below buffer_flush_threshold_samples ({buffer_flush_threshold_samples})"

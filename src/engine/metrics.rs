@@ -47,6 +47,9 @@ metrics! {
     SegmentReadBytes, "segment_read_bytes_total", "counter", "Bytes read from data segments by storage queries.";
     Segments, "segments", "gauge", "Number of committed data segments.";
     SegmentBytes, "segment_bytes", "gauge", "Size of committed data segments.";
+    RetentionDeletedSegments, "retention_deleted_segments_total", "counter", "Data segments deleted by retention.";
+    RetentionDeletedBytes, "retention_deleted_bytes_total", "counter", "Bytes of data segments deleted by retention.";
+    RetentionErrors, "retention_errors_total", "counter", "Failed retention file deletions and directory syncs.";
     Flushes, "flushes_total", "counter", "Completed data flush attempts.";
     FlushErrors, "flush_errors_total", "counter", "Failed data flush attempts.";
     FlushTime, "flush_duration_seconds_total", "counter", "Cumulative data flush duration, including WAL prune and cleanup.";
@@ -99,6 +102,10 @@ impl Default for EngineMetrics {
 impl EngineMetrics {
     pub(crate) fn add(&self, metric: Metric, value: u64) {
         self.values[metric as usize].fetch_add(value, Relaxed);
+    }
+
+    pub(crate) fn subtract(&self, metric: Metric, value: u64) {
+        self.values[metric as usize].fetch_sub(value, Relaxed);
     }
 
     pub(crate) fn set(&self, metric: Metric, value: u64) {

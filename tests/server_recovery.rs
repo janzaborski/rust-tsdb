@@ -31,6 +31,10 @@ struct Server {
 
 impl Server {
     fn spawn(data: &Path, threshold: usize, durability: &str) -> Self {
+        Self::spawn_with_args(data, threshold, durability, &[])
+    }
+
+    fn spawn_with_args(data: &Path, threshold: usize, durability: &str, extra: &[&str]) -> Self {
         let log = tempfile::Builder::new()
             .prefix("server-")
             .tempfile_in(data)
@@ -48,6 +52,7 @@ impl Server {
                 "--engine-metrics-interval",
                 "0",
             ])
+            .args(extra)
             .env("RUST_LOG", "tsdb=info")
             .env("NO_COLOR", "1")
             .env("TOKIO_WORKER_THREADS", "2")
@@ -263,6 +268,65 @@ async fn acknowledged_writes_recover_from_wal_alone_after_sigkill() {
         )
         .await;
     assert_eq!(recovered.metric(address, "wal_recovered_samples").await, 4);
+    recovered.shutdown().await;
+}
+
+#[tokio::test]
+async fn retention_cleans_up_after_replay_and_preserves_a_mixed_segment() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path();
+    let mut server = Server::spawn(data, 100, "written");
+    let address = server.ready().await;
+    server
+        .write(address, json!([input("a", &[(1000, 1)])]))
+        .await;
+    server.shutdown().await;
+    assert_eq!(data_segments(data), 1);
+
+    let mut server = Server::spawn(data, 100, "written");
+    let address = server.ready().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    server
+        .write(address, json!([input("a", &[(2000, 2), (now * 1000, 3)])]))
+        .await;
+    server.crash().await;
+    assert_eq!(data_segments(data), 1);
+
+    let expected = json!([output("a", json!([[now as f64, "3"]]))]);
+    for deleted in [1, 0] {
+        let mut recovered = Server::spawn_with_args(data, 100, "written", &["--retention", "7d"]);
+        let address = recovered.ready().await;
+        recovered.history(address, expected.clone()).await;
+        assert_eq!(data_segments(data), 1);
+        assert_eq!(
+            recovered
+                .metric(address, "retention_deleted_segments_total")
+                .await,
+            deleted
+        );
+        recovered.shutdown().await;
+    }
+
+    // A replay consisting only of expired samples creates a segment that must
+    // be collected before the server becomes ready, even without new writes.
+    let mut server = Server::spawn_with_args(data, 100, "written", &["--retention", "7d"]);
+    let address = server.ready().await;
+    server
+        .write(address, json!([input("b", &[(3000, 4)])]))
+        .await;
+    server.crash().await;
+    let mut recovered = Server::spawn_with_args(data, 100, "written", &["--retention", "7d"]);
+    let address = recovered.ready().await;
+    assert_eq!(data_segments(data), 1);
+    assert_eq!(
+        recovered
+            .metric(address, "retention_deleted_segments_total")
+            .await,
+        1
+    );
     recovered.shutdown().await;
 }
 
