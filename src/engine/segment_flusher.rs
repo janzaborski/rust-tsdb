@@ -17,6 +17,7 @@ impl SegmentFlusher {
     pub(crate) fn spawn(
         db_shared: Arc<DbShared>,
         segment_flush_interval: Duration,
+        retention_interval: Option<Duration>,
     ) -> io::Result<Self> {
         let segment_flush_interval =
             (!segment_flush_interval.is_zero()).then_some(segment_flush_interval);
@@ -25,7 +26,14 @@ impl SegmentFlusher {
 
         let join_handle = thread::Builder::new().name("segment-flush".into()).spawn({
             let stop_requested = Arc::clone(&stop_requested);
-            move || run(&db_shared, &stop_requested, segment_flush_interval)
+            move || {
+                run(
+                    &db_shared,
+                    &stop_requested,
+                    segment_flush_interval,
+                    retention_interval,
+                )
+            }
         })?;
 
         Ok(Self {
@@ -61,12 +69,15 @@ fn run(
     db_shared: &DbShared,
     stop_requested: &AtomicBool,
     segment_flush_interval: Option<Duration>,
+    retention_interval: Option<Duration>,
 ) {
-    let next_deadline = || segment_flush_interval.map(|interval| Instant::now() + interval);
-    let mut periodic_flush_deadline = next_deadline();
+    let next_flush = || segment_flush_interval.map(|interval| Instant::now() + interval);
+    let next_retention = || retention_interval.map(|interval| Instant::now() + interval);
+    let mut flush_deadline = next_flush();
+    let mut retention_deadline = next_retention();
 
     loop {
-        match periodic_flush_deadline {
+        match next_deadline(flush_deadline, retention_deadline) {
             Some(deadline) => {
                 thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
             }
@@ -77,8 +88,7 @@ fn run(
             return;
         }
 
-        let periodic_flush_due =
-            periodic_flush_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        let periodic_flush_due = flush_deadline.is_some_and(|deadline| Instant::now() >= deadline);
 
         if periodic_flush_due || db_shared.buffer_is_full() {
             match db_shared.flush() {
@@ -93,7 +103,31 @@ fn run(
                 }
             }
 
-            periodic_flush_deadline = next_deadline();
+            flush_deadline = next_flush();
+        }
+
+        if retention_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if db_shared.expire_segments().is_err() {
+                return;
+            }
+            retention_deadline = next_retention();
         }
     }
+}
+
+fn next_deadline(flush: Option<Instant>, retention: Option<Instant>) -> Option<Instant> {
+    flush.into_iter().chain(retention).min()
+}
+
+#[test]
+fn retention_deadline_is_independent_of_periodic_and_threshold_flushes() {
+    let now = Instant::now();
+    let earlier = Some(now + Duration::from_secs(1));
+    let later = Some(now + Duration::from_secs(2));
+    assert_eq!(next_deadline(None, None), None);
+    assert_eq!(next_deadline(earlier, None), earlier);
+    assert_eq!(next_deadline(None, earlier), earlier);
+    assert_eq!(next_deadline(earlier, later), earlier);
+    assert_eq!(next_deadline(later, earlier), earlier);
+    assert_eq!(next_deadline(earlier, earlier), earlier);
 }

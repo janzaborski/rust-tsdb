@@ -3,7 +3,7 @@ mod format;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -17,8 +17,14 @@ use crate::engine::metrics::{EngineMetrics, Metric};
 use crate::engine::{Index, QueryContext, QueryError, Series, StorageError};
 use crate::model::{Sample, SeriesId, TimeRange};
 
+struct SegmentMeta {
+    path: PathBuf,
+    bytes: u64,
+    series_ids: Box<[SeriesId]>,
+}
+
 struct SeriesSegment {
-    segment_idx: usize,
+    segment_number: u64,
     blocks: Vec<Block>,
 }
 
@@ -41,12 +47,15 @@ fn overlapping_blocks(blocks: &[Block], range: TimeRange) -> &[Block] {
 type SeriesBatch = (Arc<Series>, Vec<Sample>);
 type SeriesRead<'a> = (SeriesId, &'a [Block]);
 
-type ReadPlan<'a> = BTreeMap<usize, Vec<SeriesRead<'a>>>;
+type ReadPlan<'a> = BTreeMap<u64, Vec<SeriesRead<'a>>>;
 
 pub struct SegmentStore {
     dir: PathBuf,
     _lock: File,
-    segments: Vec<PathBuf>,
+    segments: HashMap<u64, SegmentMeta>,
+    // (maximum sample timestamp, segment number). Flush order can differ from sample time.
+    by_max_timestamp: BTreeSet<(u64, u64)>,
+    pending_dir_sync: bool,
     by_series: HashMap<SeriesId, Vec<SeriesSegment>>,
     next_number: u64,
     metrics: Arc<EngineMetrics>,
@@ -67,30 +76,97 @@ impl SegmentStore {
         let mut store = Self {
             dir: dir.to_path_buf(),
             _lock: lock,
-            segments: Vec::with_capacity(files.len()),
+            segments: HashMap::with_capacity(files.len()),
+            by_max_timestamp: BTreeSet::new(),
+            pending_dir_sync: false,
             by_series: HashMap::new(),
             next_number,
             metrics,
         };
         let mut latest = HashMap::new();
-        for (_, path) in files {
+        for (number, path) in files {
             let (blocks, bytes) = read_segment(&path, index, &mut latest)?;
-            store.register_segment(path, blocks, bytes);
+            store.register_segment(number, path, blocks, bytes);
         }
         Ok((store, latest))
     }
 
-    fn register_segment(&mut self, path: PathBuf, index: BlockIndex, bytes: u64) {
-        let segment_idx = self.segments.len();
-        self.segments.push(path);
+    fn register_segment(&mut self, number: u64, path: PathBuf, index: BlockIndex, bytes: u64) {
+        let mut max_timestamp = 0;
+        let mut series_ids = Vec::with_capacity(index.len());
         for (id, blocks) in index {
+            max_timestamp = max_timestamp.max(blocks.last().unwrap().end);
+            series_ids.push(id);
             self.by_series.entry(id).or_default().push(SeriesSegment {
-                segment_idx,
+                segment_number: number,
                 blocks,
             });
         }
+        self.by_max_timestamp.insert((max_timestamp, number));
+        self.segments.insert(
+            number,
+            SegmentMeta {
+                path,
+                bytes,
+                series_ids: series_ids.into_boxed_slice(),
+            },
+        );
         self.metrics.add(Metric::Segments, 1);
         self.metrics.add(Metric::SegmentBytes, bytes);
+    }
+
+    /// Return the series that lost their last on-disk samples in this pass.
+    pub(crate) fn expire_before(&mut self, cutoff: u64) -> HashSet<SeriesId> {
+        let mut removed = Vec::new();
+        let mut deleted_bytes = 0;
+        let mut affected = HashSet::new();
+        for &(timestamp, number) in self.by_max_timestamp.range(..(cutoff, 0)) {
+            let segment = &self.segments[&number];
+            if let Err(error) = fs::remove_file(&segment.path) {
+                tracing::warn!(%error, path = %segment.path.display(), "retention could not delete segment");
+                self.metrics.add(Metric::RetentionErrors, 1);
+                continue;
+            }
+            deleted_bytes += segment.bytes;
+            affected.extend(segment.series_ids.iter().copied());
+            removed.push((timestamp, number));
+        }
+
+        let deleted = removed.len() as u64;
+        if deleted > 0 {
+            for key in removed {
+                self.by_max_timestamp.remove(&key);
+                self.segments.remove(&key.1);
+            }
+            affected.retain(|id| {
+                let history = self.by_series.get_mut(id).unwrap();
+                history.retain(|entry| self.segments.contains_key(&entry.segment_number));
+                if !history.is_empty() {
+                    return false;
+                }
+                self.by_series.remove(id);
+                true
+            });
+            self.metrics
+                .set(Metric::Segments, self.segments.len() as u64);
+            self.metrics.subtract(Metric::SegmentBytes, deleted_bytes);
+            self.metrics.add(Metric::RetentionDeletedSegments, deleted);
+            self.metrics
+                .add(Metric::RetentionDeletedBytes, deleted_bytes);
+            self.pending_dir_sync = true;
+        }
+
+        // Retry a failed directory sync even if no more files expire next time.
+        if self.pending_dir_sync {
+            match File::open(&self.dir).and_then(|dir| dir.sync_all()) {
+                Ok(()) => self.pending_dir_sync = false,
+                Err(error) => {
+                    tracing::warn!(%error, path = %self.dir.display(), "retention directory sync failed");
+                    self.metrics.add(Metric::RetentionErrors, 1);
+                }
+            }
+        }
+        affected
     }
 
     pub fn flush(&mut self, series: &[(Arc<Series>, Vec<Sample>)]) -> Result<(), StorageError> {
@@ -100,7 +176,7 @@ impl SegmentStore {
         let entries = prepare_entries(series)?;
         let number = self.next_number;
         let (final_path, blocks, bytes_written) = self.commit_segment(&entries)?;
-        self.register_segment(final_path, blocks, bytes_written);
+        self.register_segment(number, final_path, blocks, bytes_written);
         self.next_number = number
             .checked_add(1)
             .ok_or_else(|| StorageError::CorruptSegment("segment number overflow".into()))?;
@@ -147,7 +223,7 @@ impl SegmentStore {
                 let blocks = overlapping_blocks(&entry.blocks, range);
                 if !blocks.is_empty() {
                     reads
-                        .entry(entry.segment_idx)
+                        .entry(entry.segment_number)
                         .or_default()
                         .push((*id, blocks));
                 }
@@ -164,10 +240,10 @@ impl SegmentStore {
     ) -> Result<HashMap<SeriesId, Vec<Sample>>, QueryError> {
         let mut result: HashMap<SeriesId, Vec<Sample>> = HashMap::new();
         let mut buffer = [0; MAX_BLOCK_BYTES];
-        for (segment_idx, reads) in self.plan_reads(ids, range, query_context)? {
+        for (number, reads) in self.plan_reads(ids, range, query_context)? {
             query_context.check_cancelled()?;
             self.read_from_segment(
-                &self.segments[segment_idx],
+                &self.segments[&number].path,
                 reads,
                 range,
                 query_context,

@@ -100,6 +100,57 @@ async fn queries_merge_disk_and_memory_and_survive_restart() {
     assert_eq!(result["data"]["result"][0]["value"], json!([3.0, "3"]));
 }
 
+#[tokio::test]
+async fn retention_hides_expired_samples_from_debug_lookback_and_windows() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let runtime = query_runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let config = DbConfig::builder(dir.path())
+        .retention(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let db = Arc::new(Db::open(config).unwrap());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let labels = LabelSet::from_pairs([("__name__", "cpu")]).unwrap();
+    db.write(WriteBatch {
+        series: vec![(
+            labels,
+            vec![
+                Sample::new((now - 120) * 1000, 7.0),
+                Sample::new(now * 1000, 3.0),
+            ],
+        )],
+    })
+    .unwrap();
+    db.flush().unwrap();
+    let app = router(db, ApiConfig::new(), QueryExecutor::new(&runtime));
+    let (_, body) = request_json(&app, "/debug/read", None).await;
+    assert_eq!(
+        body["data"]["result"][0]["values"],
+        json!([[now as f64, "3"]])
+    );
+    let (status, body) = request_json(
+        &app,
+        &format!("/api/v1/query?query=cpu&time={}", now - 10),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["result"], json!([]));
+    let (status, body) = request_json(
+        &app,
+        &format!("/api/v1/query?query=sum_over_time%28cpu%5B5m%5D%29&time={now}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["result"][0]["value"], json!([now as f64, "3"]));
+}
+
 async fn request_json(
     app: &axum::Router,
     uri: &str,
