@@ -588,6 +588,299 @@ pub(crate) fn format_prom_float(value: f64) -> String {
     }
 }
 
+pub(crate) fn evaluate_json(
+    db: &Db,
+    expr: Expr,
+    evaluation_range: EvaluationRange,
+    lookback_ms: u64,
+    query_context: &QueryContext,
+) -> Result<Vec<u8>, EvaluateError> {
+    let EvaluationRange {
+        start,
+        end,
+        step,
+        instant,
+    } = evaluation_range;
+
+    if start > end || step == 0 {
+        return Err(EvaluateError::Invalid("invalid time range or step".into()));
+    }
+
+    let count = ((end - start) / step)
+        .checked_add(1)
+        .ok_or_else(|| EvaluateError::Invalid("evaluation count overflow".into()))?;
+
+    if count > 11_000 {
+        return Err(EvaluateError::TooMuchData(
+            "query exceeds 11000 evaluation times".into(),
+        ));
+    }
+
+    let times = || (0..count).map(|k| start + k * step);
+    let mut int_buf = itoa::Buffer::new();
+    let mut float_buf = ryu::Buffer::new();
+
+    match expr {
+        Expr::Scalar(v) => {
+            let formatted = format_prom_float_str(&mut float_buf, v);
+            if instant {
+                let mut buf = Vec::with_capacity(128);
+                buf.extend_from_slice(
+                    br#"{"status":"success","data":{"resultType":"scalar","result":["#,
+                );
+                write_timestamp_secs(&mut buf, &mut int_buf, start);
+                buf.extend_from_slice(b",\"");
+                buf.extend_from_slice(formatted.as_bytes());
+                buf.extend_from_slice(b"\"]}}");
+                return Ok(buf);
+            }
+
+            let cap = 96usize
+                .saturating_add((count as usize).saturating_mul(24))
+                .min(4 << 20);
+            let mut buf = Vec::with_capacity(cap);
+            buf.extend_from_slice(
+                br#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":["#,
+            );
+
+            for (step_idx, t) in times().enumerate() {
+                if step_idx.is_multiple_of(256) {
+                    query_context.check_cancelled()?;
+                }
+                if step_idx > 0 {
+                    buf.push(b',');
+                }
+                buf.push(b'[');
+                write_timestamp_secs(&mut buf, &mut int_buf, t);
+                buf.extend_from_slice(b",\"");
+                buf.extend_from_slice(formatted.as_bytes());
+                buf.extend_from_slice(b"\"]");
+            }
+
+            buf.extend_from_slice(b"]}]}}");
+            Ok(buf)
+        }
+        expr => {
+            let (selector, window) = match expr {
+                Expr::Selector(name, labels) => (Selector::named(name, labels), None),
+                Expr::Window {
+                    function,
+                    selector,
+                    duration,
+                } => (selector, Some((function, duration))),
+                Expr::Scalar(_) => unreachable!(),
+            };
+            let lookback = window.map_or(lookback_ms, |(_, duration)| duration);
+            let series = db.query(
+                &selector.index_matchers(),
+                TimeRange::new(start.saturating_sub(lookback), end),
+                query_context,
+            )?;
+
+            let est_points = if instant {
+                series.len()
+            } else {
+                series
+                    .len()
+                    .saturating_mul((count as usize).min(256))
+                    .min(1_000_000)
+            };
+            let cap = 96usize
+                .saturating_add(series.len().saturating_mul(96))
+                .saturating_add(est_points.saturating_mul(20))
+                .min(4 << 20);
+            let mut buf = Vec::with_capacity(cap);
+
+            if instant {
+                buf.extend_from_slice(
+                    br#"{"status":"success","data":{"resultType":"vector","result":["#,
+                );
+            } else {
+                buf.extend_from_slice(
+                    br#"{"status":"success","data":{"resultType":"matrix","result":["#,
+                );
+            }
+
+            let mut points = 0usize;
+            let mut wrote_any_series = false;
+
+            for s in series {
+                query_context.check_cancelled()?;
+
+                let (mut first, mut end) = (0, 0);
+                let mut previous = None;
+                let mut wrote_header = false;
+
+                for (step_idx, t) in times().enumerate() {
+                    if step_idx.is_multiple_of(256) {
+                        query_context.check_cancelled()?;
+                    }
+
+                    while end < s.samples.len() && s.samples[end].timestamp <= t {
+                        end += 1;
+                    }
+
+                    let value = if let Some((function, duration)) = window {
+                        if let Some(lower) = t.checked_sub(duration) {
+                            while first < end && s.samples[first].timestamp <= lower {
+                                first += 1;
+                            }
+                        }
+
+                        if first == end {
+                            continue;
+                        }
+
+                        let bounds = (first, end);
+                        let value = match previous {
+                            Some((old, value)) if old == bounds => value,
+                            _ => function.evaluate(&s.samples[first..end]),
+                        };
+
+                        previous = Some((bounds, value));
+                        value
+                    } else {
+                        if end == 0 || s.samples[end - 1].timestamp < t.saturating_sub(lookback) {
+                            continue;
+                        }
+                        s.samples[end - 1].value
+                    };
+
+                    points += 1;
+                    if points > 1_000_000 {
+                        return Err(EvaluateError::TooMuchData(
+                            "query exceeds 1000000 result points".into(),
+                        ));
+                    }
+
+                    if !wrote_header {
+                        if wrote_any_series {
+                            buf.push(b',');
+                        }
+                        buf.extend_from_slice(br#"{"metric":{"#);
+                        let mut first_label = true;
+                        for (key, val) in s.labels.iter() {
+                            if window.is_some() && key == "__name__" {
+                                continue;
+                            }
+                            if !first_label {
+                                buf.push(b',');
+                            }
+                            first_label = false;
+                            write_json_str(&mut buf, key);
+                            buf.push(b':');
+                            write_json_str(&mut buf, val);
+                        }
+                        if instant {
+                            buf.extend_from_slice(br#"},"value":"#);
+                        } else {
+                            buf.extend_from_slice(br#"},"values":["#);
+                        }
+                        wrote_header = true;
+                        wrote_any_series = true;
+                    } else {
+                        buf.push(b',');
+                    }
+
+                    buf.push(b'[');
+                    write_timestamp_secs(&mut buf, &mut int_buf, t);
+                    buf.extend_from_slice(b",\"");
+                    buf.extend_from_slice(format_prom_float_str(&mut float_buf, value).as_bytes());
+                    buf.extend_from_slice(b"\"]");
+
+                    if instant {
+                        break;
+                    }
+                }
+
+                if wrote_header {
+                    if instant {
+                        buf.push(b'}');
+                    } else {
+                        buf.extend_from_slice(b"]}");
+                    }
+                }
+            }
+
+            buf.extend_from_slice(b"]}}");
+            Ok(buf)
+        }
+    }
+}
+
+fn format_prom_float_str(buf: &mut ryu::Buffer, value: f64) -> &str {
+    if value.is_nan() {
+        "NaN"
+    } else if value == f64::INFINITY {
+        "+Inf"
+    } else if value == f64::NEG_INFINITY {
+        "-Inf"
+    } else {
+        let s = buf.format_finite(value);
+        s.strip_suffix(".0").unwrap_or(s)
+    }
+}
+
+fn write_timestamp_secs(buf: &mut Vec<u8>, int_buf: &mut itoa::Buffer, ms: u64) {
+    buf.extend_from_slice(int_buf.format(ms / 1000).as_bytes());
+    let rem = (ms % 1000) as usize;
+    buf.push(b'.');
+    if rem == 0 {
+        buf.push(b'0');
+    } else {
+        buf.push(b'0' + (rem / 100) as u8);
+        if rem % 100 != 0 {
+            buf.push(b'0' + ((rem / 10) % 10) as u8);
+            if rem % 10 != 0 {
+                buf.push(b'0' + (rem % 10) as u8);
+            }
+        }
+    }
+}
+
+fn write_json_str(buf: &mut Vec<u8>, s: &str) {
+    buf.push(b'"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            b'\x08' => b"\\b",
+            b'\x0c' => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    buf.extend_from_slice(&bytes[start..i]);
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                buf.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            buf.extend_from_slice(&bytes[start..i]);
+        }
+        buf.extend_from_slice(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        buf.extend_from_slice(&bytes[start..]);
+    }
+    buf.push(b'"');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -375,6 +375,24 @@ async fn run(
 
     let lookback_ms = query_executor.query_config().query_lookback_ms;
 
+    // match query_executor
+    //     .run(timeout, move |query_context| {
+    //         let evaluation_range = query::EvaluationRange {
+    //             start,
+    //             end,
+    //             step,
+    //             instant,
+    //         };
+    //         let data = query::evaluate(&db, expr, evaluation_range, lookback_ms, &query_context)?;
+    //         Ok(success_body(&data, &query_context)?)
+    //     })
+    //     .await
+    // {
+    //     Ok(Ok(body)) => json_response(body),
+    //     Ok(Err(evaluate_error_value)) => evaluate_error(&evaluate_error_value),
+    //     Err(query_executor_error_value) => query_executor_error(&query_executor_error_value),
+    // }
+    //
     match query_executor
         .run(timeout, move |query_context| {
             let evaluation_range = query::EvaluationRange {
@@ -383,8 +401,9 @@ async fn run(
                 step,
                 instant,
             };
-            let data = query::evaluate(&db, expr, evaluation_range, lookback_ms, &query_context)?;
-            Ok(success_body(&data, &query_context)?)
+            let body =
+                query::evaluate_json(&db, expr, evaluation_range, lookback_ms, &query_context)?;
+            Ok(Bytes::from(body))
         })
         .await
     {

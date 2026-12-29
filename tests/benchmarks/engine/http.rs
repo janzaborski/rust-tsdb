@@ -179,7 +179,14 @@ async fn bench_http() {
     if enabled("http_remote_write") {
         run_http_remote_write().await;
     }
-    if enabled("http_query") {
+    if [
+        "http_query_instant",
+        "http_query_range",
+        "http_query_window",
+    ]
+    .iter()
+    .any(|name| enabled(name))
+    {
         run_http_queries().await;
     }
 }
