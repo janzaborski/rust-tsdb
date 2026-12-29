@@ -327,6 +327,31 @@ async fn retention_cleans_up_after_replay_and_preserves_a_mixed_segment() {
             .await,
         1
     );
+    recovered.history(address, expected).await;
+    let (status, body) = recovered
+        .request(address, get("/api/v1/label/host/values"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let catalog: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(catalog["data"], json!(["a"]));
+
+    // The returning series needs a fresh WAL label record before its first flush.
+    recovered
+        .write(address, json!([input("b", &[(now * 1000, 5)])]))
+        .await;
+    recovered.crash().await;
+    assert_eq!(data_segments(data), 1);
+    let mut recovered = Server::spawn_with_args(data, 100, "written", &["--retention", "7d"]);
+    let address = recovered.ready().await;
+    recovered
+        .history(
+            address,
+            json!([
+                output("a", json!([[now as f64, "3"]])),
+                output("b", json!([[now as f64, "5"]]))
+            ]),
+        )
+        .await;
     recovered.shutdown().await;
 }
 

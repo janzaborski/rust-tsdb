@@ -319,7 +319,13 @@ impl DbShared {
     pub(crate) fn expire_segments(&self) -> Result<(), DbState> {
         if let Some(cutoff) = self.retention_cutoff() {
             let mut disk = self.db_state.lock_if_running(Write(&self.disk))?;
-            disk.expire_before(cutoff);
+            let candidates = disk.expire_before(cutoff);
+            if !candidates.is_empty() {
+                // Writers hold a generation read lock from lookup through append.
+                // Keep the disk locked so a flush cannot move buffered samples in between.
+                let _generation = self.generation.write().unwrap();
+                self.index.remove_unbuffered(candidates);
+            }
         }
         Ok(())
     }
@@ -986,6 +992,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn retention_reclaims_series_across_repeated_label_churn() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DbConfig::builder(dir.path())
+            .retention(Duration::from_secs(60))
+            .segment_flush_interval(Duration::ZERO)
+            .build()
+            .unwrap();
+        let db = Db::open(config).unwrap();
+        db.write(WriteBatch {
+            series: vec![(labels("live"), vec![Sample::new(unix_millis(), 1.0)])],
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        for batch in 0..8 {
+            let series = (0..32)
+                .map(|i| (labels(&format!("{batch}-{i}")), vec![Sample::new(1, 1.0)]))
+                .collect();
+            db.write(WriteBatch { series }).unwrap();
+            db.flush().unwrap();
+            db.shared.expire_segments().unwrap();
+            assert_eq!(db.shared.metric_index_counts(), (1, 0));
+            assert_eq!(db.catalog(Some("host")), ["live"]);
+            assert_eq!(db.series_labels(&[]).len(), 1);
+        }
+    }
+
+    #[test]
+    fn retention_preserves_buffered_and_concurrent_writes_through_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DbConfig::builder(dir.path())
+            .retention(Duration::from_secs(60))
+            .segment_flush_interval(Duration::ZERO)
+            .build()
+            .unwrap();
+        let db = Db::open(config.clone()).unwrap();
+        let write = |host, sample| {
+            db.write(WriteBatch {
+                series: vec![(labels(host), vec![sample])],
+            })
+            .unwrap();
+        };
+        write("buffered", Sample::new(1, 1.0));
+        write("concurrent", Sample::new(1, 1.0));
+        db.flush().unwrap();
+
+        let fresh = Sample::new(unix_millis(), 2.0);
+        write("buffered", fresh);
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                write("concurrent", fresh);
+            });
+            start.wait();
+            db.shared.expire_segments().unwrap();
+        });
+
+        let check = |db: &Db| {
+            let rows = db
+                .query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                assert_eq!(row.samples, [fresh]);
+            }
+        };
+        check(&db);
+        db.flush().unwrap();
+        drop(db);
+        let db = Db::open(config).unwrap();
+        check(&db);
     }
 
     #[test]

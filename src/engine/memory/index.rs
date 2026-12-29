@@ -1,5 +1,5 @@
 use std::cmp::{Ordering, Reverse};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::engine::memory::series::Series;
@@ -43,6 +43,38 @@ impl Postings {
         }
 
         self.all.push(id);
+    }
+
+    fn remove_series<'a>(
+        &mut self,
+        ids: &HashSet<SeriesId>,
+        labels: impl Iterator<Item = &'a LabelSet>,
+    ) {
+        // A single batch can remove many series sharing the same label values.
+        // Filter each sorted posting list once, preserving the order of survivors.
+        let mut touched: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for labels in labels {
+            for (name, value) in labels {
+                touched.entry(name).or_default().insert(value);
+            }
+        }
+
+        self.all.retain(|id| !ids.contains(id));
+        for (name, values) in touched {
+            let entry = self.entries.get_mut(name).unwrap();
+            entry.any.retain(|id| !ids.contains(id));
+            if entry.any.is_empty() {
+                self.entries.remove(name);
+                continue;
+            }
+            for value in values {
+                let list = entry.values.get_mut(value).unwrap();
+                list.retain(|id| !ids.contains(id));
+                if list.is_empty() {
+                    entry.values.remove(value);
+                }
+            }
+        }
     }
 
     fn exact(&self, name: &str, value: &str) -> &[SeriesId] {
@@ -228,6 +260,31 @@ impl SharedIndex {
             .collect()
     }
 
+    /// The caller holds the disk and generation write locks so a writer cannot
+    /// append to a series between the buffer check and its removal.
+    pub(crate) fn remove_unbuffered(&self, mut candidates: HashSet<SeriesId>) {
+        let mut index = self.write();
+        candidates.retain(|id| index.forward[id].lock().samples().is_empty());
+        if candidates.is_empty() {
+            return;
+        }
+
+        let Index {
+            forward,
+            inverted,
+            postings,
+            ..
+        } = &mut *index;
+        postings.remove_series(
+            &candidates,
+            candidates.iter().map(|id| &*forward[id].labels),
+        );
+        for id in candidates {
+            let series = forward.remove(&id).unwrap();
+            inverted.remove(&series.labels);
+        }
+    }
+
     pub(crate) fn metric_counts(&self) -> (usize, usize) {
         let index = self.read();
         let names = index
@@ -309,6 +366,32 @@ mod tests {
 
     fn not_equal(name: &str, value: &str) -> Matcher {
         Matcher::new(name, value, MatcherOperator::NotEqual)
+    }
+
+    #[test]
+    fn eviction_prunes_shared_postings_and_assigns_a_fresh_id_on_return() {
+        let index = SharedIndex::new();
+        let a = index.encode(&label_set(&[("__name__", "cpu"), ("host", "a")]));
+        let old = label_set(&[("__name__", "cpu"), ("host", "b"), ("job", "old")]);
+        let b = index.encode(&old);
+        let c = index.encode(&label_set(&[("__name__", "mem"), ("host", "b")]));
+        let d = index.encode(&label_set(&[("__name__", "cpu"), ("host", "d")]));
+        index.remove_unbuffered(HashSet::from([b.id, c.id]));
+
+        assert_eq!(index.metric_counts(), (2, 1));
+        assert!(index.lookup(&old).is_none());
+        assert!(index.get(b.id).is_none());
+        assert!(!index.catalog(None).iter().any(|name| name == "job"));
+        assert_eq!(index.catalog(Some("__name__")), ["cpu"]);
+        assert_eq!(index.with_label("host"), [a.id, d.id]);
+        assert_eq!(index.resolve(&[not_equal("host", "a")]), [d.id]);
+        let host_b = Matcher::new("host", "b", MatcherOperator::Equal);
+        assert!(index.resolve(std::slice::from_ref(&host_b)).is_empty());
+
+        let new_id = index.encode(&old).id;
+        assert!(new_id > d.id);
+        assert_eq!(index.resolve(&[host_b]), [new_id]);
+        assert_eq!(index.resolve(&[]), [a.id, d.id, new_id]);
     }
 
     #[test]

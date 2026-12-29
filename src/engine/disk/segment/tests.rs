@@ -219,7 +219,7 @@ fn retention_removes_sparse_segments_by_sample_time_and_preserves_read_order() {
     store.flush(&[batch(&b, 20)]).unwrap();
     store.flush(&[batch(&a, 200)]).unwrap();
     store.flush(&[batch(&b, 30)]).unwrap();
-    store.expire_before(100);
+    assert!(store.expire_before(100).is_empty());
     for number in [0, 2] {
         assert!(segment_path(dir.path(), number).exists());
     }
@@ -266,7 +266,7 @@ fn retention_expires_tied_segments_together_and_keeps_the_cutoff_inclusive() {
 
     store.expire_before(10);
     assert_eq!(store.segments.len(), 3);
-    store.expire_before(11);
+    assert_eq!(store.expire_before(11), HashSet::from([b.id]));
     assert_eq!(store.by_max_timestamp, BTreeSet::from([(11, 2)]));
     assert_eq!(store.segments.len(), 1);
     assert!(!store.by_series.contains_key(&b.id));
@@ -289,7 +289,7 @@ fn retention_retries_failed_deletions_and_preserves_surviving_reads() {
     let saved = dir.path().join("saved");
     fs::rename(&path, &saved).unwrap();
     fs::create_dir(&path).unwrap();
-    store.expire_before(21);
+    assert!(store.expire_before(21).is_empty());
     assert_eq!(store.by_max_timestamp, BTreeSet::from([(10, 0)]));
     assert_eq!(store.by_series[&series.id].len(), 1);
     assert_eq!(store.by_series[&series.id][0].segment_number, 0);
@@ -303,7 +303,7 @@ fn retention_retries_failed_deletions_and_preserves_surviving_reads() {
     // Break the directory sync after the last removal, then retry with no files left.
     let original_dir = store.dir.clone();
     store.dir = dir.path().join("missing");
-    store.expire_before(21);
+    assert_eq!(store.expire_before(21), HashSet::from([series.id]));
     assert!(store.by_max_timestamp.is_empty());
     assert!(store.segments.is_empty());
     assert!(store.by_series.is_empty());

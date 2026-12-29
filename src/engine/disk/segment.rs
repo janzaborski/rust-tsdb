@@ -115,7 +115,8 @@ impl SegmentStore {
         self.metrics.add(Metric::SegmentBytes, bytes);
     }
 
-    pub(crate) fn expire_before(&mut self, cutoff: u64) {
+    /// Return the series that lost their last on-disk samples in this pass.
+    pub(crate) fn expire_before(&mut self, cutoff: u64) -> HashSet<SeriesId> {
         let mut removed = Vec::new();
         let mut deleted_bytes = 0;
         let mut affected = HashSet::new();
@@ -137,13 +138,15 @@ impl SegmentStore {
                 self.by_max_timestamp.remove(&key);
                 self.segments.remove(&key.1);
             }
-            for id in affected {
-                let history = self.by_series.get_mut(&id).unwrap();
+            affected.retain(|id| {
+                let history = self.by_series.get_mut(id).unwrap();
                 history.retain(|entry| self.segments.contains_key(&entry.segment_number));
-                if history.is_empty() {
-                    self.by_series.remove(&id);
+                if !history.is_empty() {
+                    return false;
                 }
-            }
+                self.by_series.remove(id);
+                true
+            });
             self.metrics
                 .set(Metric::Segments, self.segments.len() as u64);
             self.metrics.subtract(Metric::SegmentBytes, deleted_bytes);
@@ -163,6 +166,7 @@ impl SegmentStore {
                 }
             }
         }
+        affected
     }
 
     pub fn flush(&mut self, series: &[(Arc<Series>, Vec<Sample>)]) -> Result<(), StorageError> {
