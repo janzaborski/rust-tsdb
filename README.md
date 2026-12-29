@@ -20,6 +20,7 @@ The most commonly changed flags:
 | --- | --- | --- |
 | `--listen` | `127.0.0.1:9090` | Address and port to serve HTTP on |
 | `--data-dir` | `./data` | Directory for data segments |
+| `--retention` | disabled | Maximum age of samples visible to queries, e.g. `7d`. Fully expired segments are deleted. |
 | `--wal-dir` | `<data-dir>/wal` | Directory for the write-ahead log |
 | `--buffer-flush-threshold-samples` | `100000` | In-memory samples that trigger a flush to a data segment |
 | --segment-flush-interval | 2h | Longest time samples stay only in memory and the WAL; 0 flushes only when the buffer is full |
@@ -120,7 +121,7 @@ writes. Process memory, CPU, and thread metrics are collected on Linux.
 Use `--engine-metrics-interval` (for example `30s`) to adjust the cadence, or
 set it to `0` to disable stored snapshots. If a snapshot interval exceeds the
 query lookback, increase `--query-lookback` to avoid gaps between samples.
-Metric history shares the database's storage and has no automatic expiration. External monitors can scrape the live endpoint at
+Metric history follows the database's retention setting. External monitors can scrape the live endpoint at
 `http://localhost:8080/metrics` in Compose, including when snapshots are disabled.
 
 ## Grafana Queries

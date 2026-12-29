@@ -44,6 +44,11 @@ struct Args {
     #[arg(long, default_value_t = humantime::Duration::from(DEFAULT_SEGMENT_FLUSH_INTERVAL))]
     segment_flush_interval: humantime::Duration,
 
+    /// Show samples up to this age (e.g. 7d). Omit to keep all data.
+    /// Fully expired segments are permanently deleted.
+    #[arg(long, value_parser = parse_whole_millis)]
+    retention: Option<humantime::Duration>,
+
     /// What a write waits for before it is acknowledged: none or written.
     #[arg(long, default_value_t = DEFAULT_DURABILITY)]
     durability: Durability,
@@ -186,14 +191,16 @@ impl Args {
     }
 
     fn db_config(&self) -> Result<DbConfig, Box<dyn std::error::Error>> {
-        let db_config = DbConfig::builder(&self.data_dir)
+        let mut builder = DbConfig::builder(&self.data_dir)
             .wal_config(self.wal_config()?)
             .buffer_flush_threshold_samples(self.buffer_flush_threshold_samples)
             .durability(self.durability)
             .segment_flush_interval(self.segment_flush_interval.into())
-            .max_buffer_samples(self.max_buffer_samples)
-            .build()?;
-        Ok(db_config)
+            .max_buffer_samples(self.max_buffer_samples);
+        if let Some(retention) = self.retention {
+            builder = builder.retention(retention.into());
+        }
+        Ok(builder.build()?)
     }
 
     fn api_config(&self) -> ApiConfig {
@@ -273,4 +280,26 @@ async fn shutdown_signal() {
     tokio::signal::ctrl_c()
         .await
         .expect("install Ctrl-C handler");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_requires_positive_whole_milliseconds() {
+        assert!(Args::try_parse_from(["tsdb"]).unwrap().retention.is_none());
+        for value in ["7d", "1ms"] {
+            let args = Args::try_parse_from(["tsdb", "--retention", value]).unwrap();
+            assert!(args.db_config().is_ok());
+        }
+        for value in ["0", "1.5ms"] {
+            if let Ok(args) = Args::try_parse_from(["tsdb", "--retention", value]) {
+                assert!(args.db_config().is_err());
+            }
+        }
+        for duration in [Duration::ZERO, Duration::from_micros(1500), Duration::MAX] {
+            assert!(DbConfig::builder(".").retention(duration).build().is_err());
+        }
+    }
 }

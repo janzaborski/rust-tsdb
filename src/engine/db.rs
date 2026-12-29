@@ -1,12 +1,11 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::engine::disk::segment::SegmentStore;
 use crate::engine::disk::wal::{AppendError, Durability, Lsn, ReplaySink, Wal, WalWriter};
-use crate::engine::metrics::Snapshot;
-use crate::engine::metrics::{EngineMetrics, Metric};
+use crate::engine::metrics::{EngineMetrics, Metric, Snapshot, unix_millis};
 use crate::engine::segment_flusher::SegmentFlusher;
 use crate::engine::state::{DbStateManager, Read, Write};
 use crate::engine::{
@@ -14,6 +13,8 @@ use crate::engine::{
     WriteError,
 };
 use crate::model::{LabelSet, Matcher, Sample, SeriesId, TimeRange};
+
+const RETENTION_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteBatch {
@@ -49,6 +50,7 @@ pub(crate) struct DbShared {
     db_state: DbStateManager,
     durability: Durability,
     max_buffer_samples: usize,
+    retention_ms: Option<u64>,
 }
 
 pub struct Db {
@@ -64,6 +66,7 @@ impl Db {
             buffer_flush_threshold_samples,
             durability,
             segment_flush_interval,
+            retention,
             max_buffer_samples,
         } = db_config;
 
@@ -112,6 +115,9 @@ impl Db {
             wal_writer,
             durability,
             max_buffer_samples: max_buffer_samples.get(),
+            retention_ms: retention.map(|duration| {
+                u64::try_from(duration.as_millis()).expect("validated by DbConfigBuilder")
+            }),
         };
 
         if let Some(last_lsn) = replayed_end_lsn {
@@ -119,10 +125,15 @@ impl Db {
             db_shared.wal.prune_through(last_lsn);
         }
 
+        db_shared.expire_segments()?;
         let shared = Arc::new(db_shared);
 
-        let segment_flusher = SegmentFlusher::spawn(Arc::clone(&shared), segment_flush_interval)
-            .map_err(StorageError::Io)?;
+        let segment_flusher = SegmentFlusher::spawn(
+            Arc::clone(&shared),
+            segment_flush_interval,
+            retention.map(|_| RETENTION_INTERVAL),
+        )
+        .map_err(StorageError::Io)?;
 
         Ok(Self {
             shared,
@@ -300,6 +311,25 @@ impl DbShared {
         self.flush_locked(&mut disk)
     }
 
+    fn retention_cutoff(&self) -> Option<u64> {
+        self.retention_ms
+            .map(|age| unix_millis().saturating_sub(age))
+    }
+
+    pub(crate) fn expire_segments(&self) -> Result<(), DbState> {
+        if let Some(cutoff) = self.retention_cutoff() {
+            let mut disk = self.db_state.lock_if_running(Write(&self.disk))?;
+            let candidates = disk.expire_before(cutoff);
+            if !candidates.is_empty() {
+                // Writers hold a generation read lock from lookup through append.
+                // Keep the disk locked so a flush cannot move buffered samples in between.
+                let _generation = self.generation.write().unwrap();
+                self.index.remove_unbuffered(candidates);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn flush(&self) -> Result<(), DbError> {
         self.flush_if_at_least(1)
     }
@@ -416,7 +446,7 @@ impl DbShared {
     ) -> Result<Vec<SeriesResult>, QueryError> {
         let started = Instant::now();
 
-        let result = self.query_range(matchers, range, query_context);
+        let result = self.query_range(matchers, range, query_context, self.retention_cutoff());
 
         self.metrics.time(Metric::QueryTime, started.elapsed());
         self.metrics.add(Metric::Queries, 1);
@@ -437,8 +467,9 @@ impl DbShared {
     fn query_range(
         &self,
         matchers: &[Matcher],
-        range: TimeRange,
+        mut range: TimeRange,
         query_context: &QueryContext,
+        cutoff: Option<u64>,
     ) -> Result<Vec<SeriesResult>, QueryError> {
         if range.start > range.end {
             return Err(QueryError::InvalidTimeRange {
@@ -448,6 +479,13 @@ impl DbShared {
         }
 
         let disk = self.db_state.lock_if_running(Read(&self.disk))?;
+        if let Some(cutoff) = cutoff {
+            if range.end < cutoff {
+                query_context.check_cancelled()?;
+                return Ok(Vec::new());
+            }
+            range.start = range.start.max(cutoff);
+        }
 
         let series = self.index.series(matchers);
         let ids: Vec<SeriesId> = series.iter().map(|s| s.id).collect();
@@ -908,6 +946,207 @@ mod tests {
             .query(&[], TimeRange::new(1, 64), &QueryContext::unlimited())
             .unwrap();
         assert_eq!(series.iter().map(|s| s.samples.len()).sum::<usize>(), 128);
+    }
+
+    #[test]
+    fn retention_clips_disk_and_buffer_before_charging_the_sample_limit() {
+        use crate::engine::QueryCancellation;
+        let db = TestDb::new();
+        let write = |times: &[u64]| {
+            db.write(WriteBatch {
+                series: ["a", "b"]
+                    .map(|host| {
+                        (
+                            labels(host),
+                            times.iter().map(|&t| Sample::new(t, 1.0)).collect(),
+                        )
+                    })
+                    .into(),
+            })
+            .unwrap();
+        };
+        write(&[99, 100, 101]);
+        db.flush().unwrap();
+        write(&[102, 103, 104]);
+        let read = |cutoff, end, limit| {
+            let ctx = QueryContext::new(
+                QueryCancellation::new(Arc::default(), Arc::default()),
+                limit,
+            );
+            db.shared
+                .query_range(&[], TimeRange::new(0, end), &ctx, Some(cutoff))
+                .unwrap()
+        };
+        assert!(read(100, 99, 0).is_empty());
+        for (cutoff, end, expected) in [
+            (100, 104, vec![100, 101, 102, 103, 104]),
+            (103, 104, vec![103, 104]),
+            (100, 100, vec![100]),
+        ] {
+            let rows = read(cutoff, end, 2 * expected.len());
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                assert_eq!(
+                    row.samples.iter().map(|s| s.timestamp).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retention_reclaims_series_across_repeated_label_churn() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DbConfig::builder(dir.path())
+            .retention(Duration::from_secs(60))
+            .segment_flush_interval(Duration::ZERO)
+            .build()
+            .unwrap();
+        let db = Db::open(config).unwrap();
+        db.write(WriteBatch {
+            series: vec![(labels("live"), vec![Sample::new(unix_millis(), 1.0)])],
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        for batch in 0..8 {
+            let series = (0..32)
+                .map(|i| (labels(&format!("{batch}-{i}")), vec![Sample::new(1, 1.0)]))
+                .collect();
+            db.write(WriteBatch { series }).unwrap();
+            db.flush().unwrap();
+            db.shared.expire_segments().unwrap();
+            assert_eq!(db.shared.metric_index_counts(), (1, 0));
+            assert_eq!(db.catalog(Some("host")), ["live"]);
+            assert_eq!(db.series_labels(&[]).len(), 1);
+        }
+    }
+
+    #[test]
+    fn retention_preserves_buffered_and_concurrent_writes_through_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DbConfig::builder(dir.path())
+            .retention(Duration::from_secs(60))
+            .segment_flush_interval(Duration::ZERO)
+            .build()
+            .unwrap();
+        let db = Db::open(config.clone()).unwrap();
+        let write = |host, sample| {
+            db.write(WriteBatch {
+                series: vec![(labels(host), vec![sample])],
+            })
+            .unwrap();
+        };
+        write("buffered", Sample::new(1, 1.0));
+        write("concurrent", Sample::new(1, 1.0));
+        db.flush().unwrap();
+
+        let fresh = Sample::new(unix_millis(), 2.0);
+        write("buffered", fresh);
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                write("concurrent", fresh);
+            });
+            start.wait();
+            db.shared.expire_segments().unwrap();
+        });
+
+        let check = |db: &Db| {
+            let rows = db
+                .query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                assert_eq!(row.samples, [fresh]);
+            }
+        };
+        check(&db);
+        db.flush().unwrap();
+        drop(db);
+        let db = Db::open(config).unwrap();
+        check(&db);
+    }
+
+    #[test]
+    fn retention_runs_with_an_empty_buffer_and_periodic_flush_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DbConfig::builder(dir.path())
+            .retention(Duration::from_secs(60))
+            .segment_flush_interval(Duration::ZERO)
+            .build()
+            .unwrap();
+        let db = Db::open(config).unwrap();
+        db.segment_flusher.stop();
+        db.write(WriteBatch {
+            series: vec![(labels("a"), vec![Sample::new(1, 1.0)])],
+        })
+        .unwrap();
+        db.flush().unwrap();
+        let worker = SegmentFlusher::spawn(
+            Arc::clone(&db.shared),
+            Duration::ZERO,
+            Some(Duration::from_millis(5)),
+        )
+        .unwrap();
+        eventually("retention with an empty buffer", || {
+            db.metric_snapshot()[Metric::Segments as usize] == Some(0.0)
+        });
+        worker.stop();
+        assert_eq!(db.metric_snapshot()[Metric::Flushes as usize], Some(1.0));
+    }
+
+    #[test]
+    fn retention_cleanup_serializes_with_reads_and_updates_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DbConfig::builder(dir.path())
+            .retention(Duration::from_secs(60))
+            .segment_flush_interval(Duration::ZERO)
+            .build()
+            .unwrap();
+        let db = Db::open(config).unwrap();
+        let write_segment = |t| {
+            db.write(WriteBatch {
+                series: vec![(labels("a"), vec![Sample::new(t, 1.0)])],
+            })
+            .unwrap();
+            db.flush().unwrap();
+        };
+        write_segment(10);
+        write_segment(20);
+        let expired_bytes = db.metric_snapshot()[Metric::SegmentBytes as usize].unwrap();
+        write_segment(unix_millis());
+        let kept_bytes =
+            db.metric_snapshot()[Metric::SegmentBytes as usize].unwrap() - expired_bytes;
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..64 {
+                    let result = db
+                        .query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+                        .unwrap();
+                    assert_eq!(result[0].samples.len(), 1);
+                }
+            });
+            start.wait();
+            db.shared.expire_segments().unwrap();
+        });
+        let metrics = db.metric_snapshot();
+        assert_eq!(metrics[Metric::Segments as usize], Some(1.0));
+        assert_eq!(
+            metrics[Metric::RetentionDeletedSegments as usize],
+            Some(2.0)
+        );
+        assert_eq!(metrics[Metric::SegmentBytes as usize], Some(kept_bytes));
+        assert_eq!(
+            metrics[Metric::RetentionDeletedBytes as usize],
+            Some(expired_bytes)
+        );
+        assert_eq!(metrics[Metric::RetentionErrors as usize], Some(0.0));
+        db.shutdown().unwrap();
+        assert!(db.shared.expire_segments().is_err());
     }
 
     #[test]
