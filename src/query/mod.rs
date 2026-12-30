@@ -464,6 +464,7 @@ pub(crate) fn evaluate_json(
     expr: Expr,
     evaluation_range: EvaluationRange,
     lookback_ms: u64,
+    max_points: usize,
     query_context: &QueryContext,
 ) -> Result<Vec<u8>, EvaluateError> {
     let EvaluationRange {
@@ -640,10 +641,10 @@ pub(crate) fn evaluate_json(
                     };
 
                     points += 1;
-                    if points > 1_000_000 {
-                        return Err(EvaluateError::TooMuchData(
-                            "query exceeds 1000000 result points".into(),
-                        ));
+                    if points > max_points {
+                        return Err(EvaluateError::TooMuchData(format!(
+                            "query exceeds {max_points} result points"
+                        )));
                     }
 
                     let first_point = !wrote_header;
@@ -839,6 +840,7 @@ mod tests {
                 instant,
             },
             crate::DEFAULT_QUERY_LOOKBACK_MS,
+            crate::DEFAULT_MAX_QUERY_POINTS.get(),
             &QueryContext::unlimited(),
         )?;
 

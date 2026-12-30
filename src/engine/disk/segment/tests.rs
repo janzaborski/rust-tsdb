@@ -160,7 +160,12 @@ fn query_only_reads_intersecting_blocks_and_charges_returned_samples() {
 fn sparse_series_use_only_matching_files_before_and_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let mut index = Index::new();
-    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let (mut store, _) = SegmentStore::open(
+        SegmentStoreConfig::builder(dir.path()).build(),
+        &mut index,
+        Arc::default(),
+    )
+    .unwrap();
     let a = LabelSet::from_pairs([("host", "a")]).unwrap();
     let b = LabelSet::from_pairs([("host", "b")]).unwrap();
     let series_a = index.encode(&a);
@@ -212,7 +217,12 @@ fn sparse_series_use_only_matching_files_before_and_after_restart() {
     drop(store);
     let mut index = Index::new();
     index.encode(&b);
-    let (store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let (store, _) = SegmentStore::open(
+        SegmentStoreConfig::builder(dir.path()).build(),
+        &mut index,
+        Arc::default(),
+    )
+    .unwrap();
     check(&store, &index);
 }
 
@@ -220,7 +230,12 @@ fn sparse_series_use_only_matching_files_before_and_after_restart() {
 fn retention_removes_sparse_segments_by_sample_time_and_preserves_read_order() {
     let dir = tempfile::tempdir().unwrap();
     let mut index = Index::new();
-    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let (mut store, _) = SegmentStore::open(
+        SegmentStoreConfig::builder(dir.path()).build(),
+        &mut index,
+        Arc::default(),
+    )
+    .unwrap();
     let labels = LabelSet::from_pairs([("host", "a")]).unwrap();
     let a = index.encode(&labels);
     let b = index.encode(&LabelSet::from_pairs([("host", "b")]).unwrap());
@@ -251,7 +266,12 @@ fn retention_removes_sparse_segments_by_sample_time_and_preserves_read_order() {
     check(&store, a.id);
     drop(store);
     let mut index = Index::new();
-    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let (mut store, _) = SegmentStore::open(
+        SegmentStoreConfig::builder(dir.path()).build(),
+        &mut index,
+        Arc::default(),
+    )
+    .unwrap();
     check(&store, index.id_for(&labels).unwrap());
     store.expire_before(300);
     assert_eq!(store.segments.len(), 1);
@@ -266,7 +286,12 @@ fn retention_removes_sparse_segments_by_sample_time_and_preserves_read_order() {
 fn retention_expires_tied_segments_together_and_keeps_the_cutoff_inclusive() {
     let dir = tempfile::tempdir().unwrap();
     let mut index = Index::new();
-    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let (mut store, _) = SegmentStore::open(
+        SegmentStoreConfig::builder(dir.path()).build(),
+        &mut index,
+        Arc::default(),
+    )
+    .unwrap();
     let a = index.encode(&LabelSet::from_pairs([("host", "a")]).unwrap());
     let b = index.encode(&LabelSet::from_pairs([("host", "b")]).unwrap());
     let batch = |series: &Arc<Series>, t| (Arc::clone(series), vec![Sample::new(t, 1.0)]);
@@ -288,7 +313,12 @@ fn retention_expires_tied_segments_together_and_keeps_the_cutoff_inclusive() {
 fn retention_retries_failed_deletions_and_preserves_surviving_reads() {
     let dir = tempfile::tempdir().unwrap();
     let mut index = Index::new();
-    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let (mut store, _) = SegmentStore::open(
+        SegmentStoreConfig::builder(dir.path()).build(),
+        &mut index,
+        Arc::default(),
+    )
+    .unwrap();
     let series = index.encode(&LabelSet::from_pairs([]).unwrap());
     for t in [10, 20] {
         store
@@ -328,7 +358,11 @@ fn assert_corrupt(data: &[u8]) {
     let dir = tempfile::tempdir().unwrap();
     let path = segment_path(dir.path(), 0);
     fs::write(&path, data).unwrap();
-    let result = SegmentStore::open(dir.path(), &mut Index::new(), Arc::default());
+    let result = SegmentStore::open(
+        SegmentStoreConfig::builder(dir.path()).build(),
+        &mut Index::new(),
+        Arc::default(),
+    );
     assert!(
         matches!(result, Err(StorageError::CorruptSegment(reason)) if reason.contains("segment-"))
     );
@@ -412,7 +446,11 @@ fn open_checks_timestamps_even_with_valid_checksums() {
     }
     fs::write(segment_path(dir.path(), 1), original).unwrap();
     assert!(matches!(
-        SegmentStore::open(dir.path(), &mut Index::new(), Arc::default()),
+        SegmentStore::open(
+            SegmentStoreConfig::builder(dir.path()).build(),
+            &mut Index::new(),
+            Arc::default()
+        ),
         Err(StorageError::CorruptSegment(_))
     ));
 }
@@ -449,7 +487,12 @@ fn discovery_rejects_malformed_committed_names_and_ignores_temporary_files() {
 fn empty_and_invalid_batches_do_not_publish_a_segment() {
     let dir = tempfile::tempdir().unwrap();
     let mut index = Index::new();
-    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let (mut store, _) = SegmentStore::open(
+        SegmentStoreConfig::builder(dir.path()).build(),
+        &mut index,
+        Arc::default(),
+    )
+    .unwrap();
     let series = index.encode(&LabelSet::from_pairs([]).unwrap());
     store.flush(&[]).unwrap();
     for batch in [
@@ -472,7 +515,12 @@ fn empty_and_invalid_batches_do_not_publish_a_segment() {
 fn inclusive_queries_distinguish_gaps_within_and_between_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let mut index = Index::new();
-    let (mut store, _) = SegmentStore::open(dir.path(), &mut index, Arc::default()).unwrap();
+    let (mut store, _) = SegmentStore::open(
+        SegmentStoreConfig::builder(dir.path()).build(),
+        &mut index,
+        Arc::default(),
+    )
+    .unwrap();
     let series = index.encode(&LabelSet::from_pairs([]).unwrap());
     let ids = [series.id];
     let data = (0..1025).map(|t| Sample::new(2 * t, 1.0)).collect();

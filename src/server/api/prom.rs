@@ -381,7 +381,9 @@ async fn run(
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
 
-    let lookback_ms = query_executor.query_config().query_lookback_ms;
+    let query_config = query_executor.query_config();
+    let lookback_ms = query_config.query_lookback_ms;
+    let max_query_points = query_config.max_query_points.get();
 
     match query_executor
         .run(timeout, move |query_context| {
@@ -391,8 +393,16 @@ async fn run(
                 step,
                 instant,
             };
-            let body =
-                query::evaluate_json(&db, expr, evaluation_range, lookback_ms, &query_context)?;
+
+            let body = query::evaluate_json(
+                &db,
+                expr,
+                evaluation_range,
+                lookback_ms,
+                max_query_points,
+                &query_context,
+            )?;
+
             Ok(Bytes::from(body))
         })
         .await

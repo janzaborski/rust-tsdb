@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::engine::disk::segment::SegmentStore;
 use crate::engine::disk::wal::{AppendError, Durability, Lsn, ReplaySink, Wal, WalWriter};
@@ -13,8 +13,6 @@ use crate::engine::{
     StorageError, WriteError,
 };
 use crate::model::{LabelSet, Matcher, Sample, SeriesId, TimeRange};
-
-const RETENTION_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteBatch {
@@ -55,18 +53,20 @@ pub struct Db {
 impl Db {
     pub fn open(db_config: DbConfig) -> Result<Self, DbError> {
         let DbConfig {
-            data_dir,
+            segment_store_config,
             wal_config,
             buffer_flush_threshold_samples,
             durability,
             segment_flush_interval,
             retention,
+            retention_interval,
             max_buffer_samples,
         } = db_config;
 
         let metrics = Arc::new(EngineMetrics::default());
         let mut index = Index::new();
-        let (disk, latest) = SegmentStore::open(&data_dir, &mut index, Arc::clone(&metrics))?;
+        let (disk, latest) =
+            SegmentStore::open(segment_store_config, &mut index, Arc::clone(&metrics))?;
 
         for (id, timestamp) in latest {
             if let Some(series) = index.get(id) {
@@ -125,7 +125,7 @@ impl Db {
         let segment_flusher = SegmentFlusher::spawn(
             Arc::clone(&shared),
             segment_flush_interval,
-            retention.map(|_| RETENTION_INTERVAL),
+            retention.map(|_| retention_interval),
         )
         .map_err(StorageError::Io)?;
 

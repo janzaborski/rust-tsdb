@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
+use tsdb::engine::disk::segment::{DEFAULT_SEGMENT_MMAP_CACHE_SIZE, SegmentStoreConfig};
 use tsdb::engine::disk::wal::{
     DEFAULT_WAL_BUFFER_CAPACITY, DEFAULT_WAL_FLUSH_INTERVAL, DEFAULT_WAL_FLUSH_THRESHOLD,
     DEFAULT_WAL_GROUP_COMMIT_BYTES, DEFAULT_WAL_GROUP_COMMIT_DELAY, DEFAULT_WAL_SEGMENT_MAX_BYTES,
@@ -11,10 +12,10 @@ use tsdb::engine::disk::wal::{
 use tsdb::{
     ApiConfig, DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES, DEFAULT_DURABILITY,
     DEFAULT_ENGINE_METRICS_INTERVAL, DEFAULT_MAX_BUFFER_SAMPLES,
-    DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_QUERY_SAMPLES, DEFAULT_MAX_QUEUED_QUERIES,
-    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS, DEFAULT_QUERY_QUEUE_TIMEOUT,
-    DEFAULT_QUERY_TIMEOUT, DEFAULT_SEGMENT_FLUSH_INTERVAL, DbConfig, QueryConfig, ServerConfig,
-    ServerRuntime,
+    DEFAULT_MAX_DECOMPRESSED_BODY_BYTES, DEFAULT_MAX_QUERY_POINTS, DEFAULT_MAX_QUERY_SAMPLES,
+    DEFAULT_MAX_QUEUED_QUERIES, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_QUERY_LOOKBACK_MS,
+    DEFAULT_QUERY_QUEUE_TIMEOUT, DEFAULT_QUERY_TIMEOUT, DEFAULT_RETENTION_INTERVAL,
+    DEFAULT_SEGMENT_FLUSH_INTERVAL, DbConfig, QueryConfig, ServerConfig, ServerRuntime,
 };
 
 const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:9090";
@@ -90,6 +91,10 @@ struct Args {
     #[arg(long, default_value_t = DEFAULT_MAX_QUERY_SAMPLES)]
     max_query_samples: NonZeroUsize,
 
+    /// Result points one query may return in its response. A larger query gets 422.
+    #[arg(long, default_value_t = DEFAULT_MAX_QUERY_POINTS)]
+    max_query_points: NonZeroUsize,
+
     /// Largest request body accepted on any endpoint, as received
     /// (still compressed for remote write). Larger requests get 413.
     #[arg(long, default_value_t = DEFAULT_MAX_REQUEST_BODY_BYTES)]
@@ -164,6 +169,18 @@ struct Args {
         conflicts_with_all = ["wal_group_commit_delay", "wal_group_commit_bytes"]
     )]
     wal_no_group_commit: bool,
+
+    /// Maximum number of memory-mapped data segments kept open in the read cache.
+    #[arg(long, default_value_t = DEFAULT_SEGMENT_MMAP_CACHE_SIZE)]
+    segment_mmap_cache_size: NonZeroUsize,
+
+    /// Interval between background retention cleanup passes.
+    #[arg(
+    long,
+    value_parser = parse_nonzero_duration,
+    default_value_t = humantime::Duration::from(DEFAULT_RETENTION_INTERVAL)
+)]
+    retention_interval: humantime::Duration,
 }
 
 impl Args {
@@ -172,12 +189,14 @@ impl Args {
             .wal_dir
             .clone()
             .unwrap_or_else(|| self.data_dir.join("wal"));
+
         let group_commit = (!self.wal_no_group_commit).then(|| {
             GroupCommit::new(
                 self.wal_group_commit_delay.into(),
                 self.wal_group_commit_bytes,
             )
         });
+
         let wal_config = WalConfig::builder(wal_dir)
             .segment_max_bytes(self.wal_segment_max_bytes)
             .flush_interval(self.wal_flush_interval.into())
@@ -187,19 +206,30 @@ impl Args {
             .use_writeback(self.wal_use_writeback)
             .group_commit(group_commit)
             .build()?;
+
         Ok(wal_config)
+    }
+
+    fn segment_store_config(&self) -> SegmentStoreConfig {
+        SegmentStoreConfig::builder(&self.data_dir)
+            .mmap_cache_size(self.segment_mmap_cache_size)
+            .build()
     }
 
     fn db_config(&self) -> Result<DbConfig, Box<dyn std::error::Error>> {
         let mut builder = DbConfig::builder(&self.data_dir)
+            .segment_store_config(self.segment_store_config())
             .wal_config(self.wal_config()?)
             .buffer_flush_threshold_samples(self.buffer_flush_threshold_samples)
             .durability(self.durability)
             .segment_flush_interval(self.segment_flush_interval.into())
+            .retention_interval(self.retention_interval.into())
             .max_buffer_samples(self.max_buffer_samples);
+
         if let Some(retention) = self.retention {
             builder = builder.retention(retention.into());
         }
+
         Ok(builder.build()?)
     }
 
@@ -219,6 +249,7 @@ impl Args {
             .query_queue_timeout(self.query_queue_timeout.into())
             .query_timeout(self.query_timeout.into())
             .max_query_samples(self.max_query_samples)
+            .max_query_points(self.max_query_points)
             .query_lookback_ms(query_lookback_ms);
 
         if let Some(query_threads) = self.query_threads {

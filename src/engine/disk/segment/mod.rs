@@ -1,13 +1,17 @@
+mod config;
 mod format;
 mod mmap;
 
 #[cfg(test)]
 mod tests;
 
+pub use config::{DEFAULT_SEGMENT_MMAP_CACHE_SIZE, SegmentStoreConfig, SegmentStoreConfigBuilder};
+
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -20,8 +24,6 @@ use mmap::Mmap;
 use crate::engine::metrics::{EngineMetrics, Metric};
 use crate::engine::{Index, QueryContext, QueryError, Series, StorageError};
 use crate::model::{Sample, SeriesId, TimeRange};
-
-const MAX_MAPPED_SEGMENTS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct SegmentId(u64);
@@ -89,13 +91,21 @@ struct CachedMappedSegment {
     last_tick_used: AtomicU64,
 }
 
-#[derive(Default)]
 struct MappedSegmentsCache {
     entries: RwLock<HashMap<SegmentId, CachedMappedSegment>>,
     tick: AtomicU64,
+    max_entries: NonZeroUsize,
 }
 
 impl MappedSegmentsCache {
+    fn new(max_entries: NonZeroUsize) -> Self {
+        Self {
+            entries: RwLock::new(HashMap::with_capacity(max_entries.get())),
+            tick: AtomicU64::new(0),
+            max_entries,
+        }
+    }
+
     fn get_or_open(&self, id: SegmentId, path: &Path) -> Result<Arc<MappedSegment>, StorageError> {
         {
             let entries = self.entries.read().unwrap();
@@ -116,7 +126,7 @@ impl MappedSegmentsCache {
                 existing.last_tick_used.store(tick, Ordering::Relaxed);
                 (Arc::clone(&existing.mapped_segment), Some(opened))
             } else {
-                let evicted = if entries.len() >= MAX_MAPPED_SEGMENTS {
+                let evicted = if entries.len() >= self.max_entries.get() {
                     entries
                         .iter()
                         .min_by_key(|(_, entry)| entry.last_tick_used.load(Ordering::Relaxed))
@@ -218,19 +228,19 @@ pub struct SegmentStore {
 
 impl SegmentStore {
     pub(crate) fn open(
-        dir: &Path,
+        config: SegmentStoreConfig,
         index: &mut Index,
         metrics: Arc<EngineMetrics>,
     ) -> Result<(Self, HashMap<SeriesId, u64>), StorageError> {
-        let lock = lock_directory(dir)?;
-        let files = discover_segments(dir)?;
+        let lock = lock_directory(&config.dir)?;
+        let files = discover_segments(&config.dir)?;
         let next_id = files
             .last()
             .map_or(Some(SegmentId(0)), |(id, _)| id.checked_next())
             .ok_or_else(|| StorageError::CorruptSegment("segment number overflow".into()))?;
 
         let mut store = Self {
-            dir: dir.to_path_buf(),
+            dir: config.dir,
             _lock: lock,
             segments: HashMap::with_capacity(files.len()),
             by_max_timestamp: BTreeSet::new(),
@@ -238,7 +248,7 @@ impl SegmentStore {
             by_series: HashMap::new(),
             next_id,
             metrics,
-            mmaps_cache: MappedSegmentsCache::default(),
+            mmaps_cache: MappedSegmentsCache::new(config.mmap_cache_size),
         };
 
         let mut latest = HashMap::new();
