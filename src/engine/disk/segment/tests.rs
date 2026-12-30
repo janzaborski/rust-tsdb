@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8};
 
 use super::*;
-use crate::engine::query_context::QueryCancellation;
+use crate::engine::QueryCancellation;
 use crate::engine::{Db, DbConfig, WriteBatch};
 use crate::model::LabelSet;
 
@@ -66,10 +66,13 @@ fn restart_preserves_bits_and_labels_across_block_boundaries() {
     let db = open(dir.path());
     let result = db
         .query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+        .unwrap()
+        .collect()
         .unwrap();
+
     assert_eq!(result.len(), 3);
     for (labels, expected) in batch.series {
-        let actual = &result.iter().find(|r| r.labels == labels).unwrap().samples;
+        let actual = &result.iter().find(|r| *r.labels == labels).unwrap().samples;
         assert_eq!(actual.len(), expected.len());
         for (a, b) in actual.iter().zip(expected) {
             assert_eq!(a.timestamp, b.timestamp);
@@ -111,8 +114,11 @@ fn query_only_reads_intersecting_blocks_and_charges_returned_samples() {
         "a",
         crate::model::MatcherOperator::Equal,
     )];
-    let query =
-        |start, end, ctx: &QueryContext| db.query(&matchers, TimeRange::new(start, end), ctx);
+    let query = |start, end, ctx: &QueryContext| {
+        db.query(&matchers, TimeRange::new(start, end), ctx)
+            .and_then(|cursor| cursor.collect())
+    };
+
     assert!(
         query(2049, 3000, &context(1, false)).unwrap()[0]
             .samples
@@ -144,7 +150,8 @@ fn query_only_reads_intersecting_blocks_and_charges_returned_samples() {
     fs::write(&path, bytes).unwrap();
     query(0, 2048, &context(2049, false)).unwrap();
     assert!(matches!(
-        db.query(&[], TimeRange::new(2048, 2048), &QueryContext::unlimited()),
+        db.query(&[], TimeRange::new(2048, 2048), &QueryContext::unlimited())
+            .and_then(|cursor| cursor.collect()),
         Err(QueryError::Storage(StorageError::CorruptSegment(_)))
     ));
 }
@@ -180,10 +187,13 @@ fn sparse_series_use_only_matching_files_before_and_after_restart() {
 
         let range = TimeRange::new(30, 120);
         let plan = store.plan_reads(&ids, range, &ctx).unwrap();
-        assert_eq!(plan.keys().copied().collect::<Vec<_>>(), [0, 1, 2, 3]);
-        assert_eq!(plan[&0].len(), 1);
-        assert_eq!(plan[&0][0].0, ids[0]);
-        assert_eq!(plan[&2].len(), 2);
+        assert_eq!(
+            plan.keys().copied().collect::<Vec<_>>(),
+            [0, 1, 2, 3].map(SegmentId)
+        );
+        assert_eq!(plan[&SegmentId(0)].len(), 1);
+        assert_eq!(plan[&SegmentId(0)][0].0, ids[0]);
+        assert_eq!(plan[&SegmentId(2)].len(), 2);
 
         let result = store.read(&ids, range, &context(5, false)).unwrap();
         let times = |id| result[&id].iter().map(|s| s.timestamp).collect::<Vec<_>>();
@@ -196,7 +206,7 @@ fn sparse_series_use_only_matching_files_before_and_after_restart() {
         let recent = store
             .plan_reads(&ids[1..], TimeRange::new(40, 40), &ctx)
             .unwrap();
-        assert_eq!(recent.keys().copied().collect::<Vec<_>>(), [3]);
+        assert_eq!(recent.keys().copied().collect::<Vec<_>>(), [SegmentId(3)]);
     };
     check(&store, &index);
     drop(store);
@@ -267,11 +277,11 @@ fn retention_expires_tied_segments_together_and_keeps_the_cutoff_inclusive() {
     store.expire_before(10);
     assert_eq!(store.segments.len(), 3);
     assert_eq!(store.expire_before(11), HashSet::from([b.id]));
-    assert_eq!(store.by_max_timestamp, BTreeSet::from([(11, 2)]));
+    assert_eq!(store.by_max_timestamp, BTreeSet::from([(11, SegmentId(2))]));
     assert_eq!(store.segments.len(), 1);
     assert!(!store.by_series.contains_key(&b.id));
     assert_eq!(store.by_series[&a.id].len(), 1);
-    assert_eq!(store.by_series[&a.id][0].segment_number, 2);
+    assert_eq!(store.by_series[&a.id][0].id, SegmentId(2));
 }
 
 #[test]
@@ -290,9 +300,9 @@ fn retention_retries_failed_deletions_and_preserves_surviving_reads() {
     fs::rename(&path, &saved).unwrap();
     fs::create_dir(&path).unwrap();
     assert!(store.expire_before(21).is_empty());
-    assert_eq!(store.by_max_timestamp, BTreeSet::from([(10, 0)]));
+    assert_eq!(store.by_max_timestamp, BTreeSet::from([(10, SegmentId(0))]));
     assert_eq!(store.by_series[&series.id].len(), 1);
-    assert_eq!(store.by_series[&series.id][0].segment_number, 0);
+    assert_eq!(store.by_series[&series.id][0].id, SegmentId(0));
     assert!(!segment_path(dir.path(), 1).exists());
     fs::remove_dir(&path).unwrap();
     fs::rename(&saved, &path).unwrap();
@@ -416,8 +426,8 @@ fn discovery_rejects_malformed_committed_names_and_ignores_temporary_files() {
     assert_eq!(
         discover_segments(dir.path()).unwrap(),
         [
-            (2, segment_path(dir.path(), 2)),
-            (12, segment_path(dir.path(), 12))
+            (SegmentId(2), segment_path(dir.path(), 2)),
+            (SegmentId(12), segment_path(dir.path(), 12)),
         ]
     );
     for name in [
@@ -453,7 +463,7 @@ fn empty_and_invalid_batches_do_not_publish_a_segment() {
         ));
     }
     assert!(store.segments.is_empty());
-    assert_eq!(store.next_number, 0);
+    assert_eq!(store.next_id, SegmentId(0));
     assert!(!segment_path(dir.path(), 0).with_extension("tmp").exists());
     assert!(!segment_path(dir.path(), 0).exists());
 }

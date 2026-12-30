@@ -175,19 +175,21 @@ fn bench_flush_and_query_allocs() {
     let matchers = [Matcher::new("region", "us-east-1", MatcherOperator::Equal)];
     let range = TimeRange::new(0, 60_000);
 
+    let run_query = || {
+        let ctx = QueryContext::unlimited();
+        let mut cursor = db.query(&matchers, range, &ctx).unwrap();
+        while let Some((labels, samples)) = cursor.next_series().unwrap() {
+            black_box((labels, samples));
+        }
+    };
+
     // Warmup query.
-    black_box(
-        db.query(&matchers, range, &QueryContext::unlimited())
-            .unwrap(),
-    );
+    run_query();
 
     let queries = 50usize;
     let (_, mem_q) = crate::measure_allocs(|| {
         for _ in 0..queries {
-            black_box(
-                db.query(&matchers, range, &QueryContext::unlimited())
-                    .unwrap(),
-            );
+            run_query();
         }
     });
     println!(
@@ -211,10 +213,7 @@ fn bench_flush_and_query_allocs() {
 
     let (_, disk_q) = crate::measure_allocs(|| {
         for _ in 0..queries {
-            black_box(
-                db.query(&matchers, range, &QueryContext::unlimited())
-                    .unwrap(),
-            );
+            run_query();
         }
     });
     println!(

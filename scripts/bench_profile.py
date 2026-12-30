@@ -583,9 +583,13 @@ def main() -> None:
             if not args.dry_run:
                 mem_raw_chunks.append(f"### {mt}\n{res.stdout}\n")
                 for ln in res.stdout.splitlines():
-                    if ln.startswith(("mem ", "alloc ")):
-                        print(f"  {ln}", flush=True)
-                        mem_lines.append(ln)
+                    for prefix in ("mem", "alloc "):
+                        idx = ln.find(prefix)
+                        if idx != -1:
+                            clean = ln[idx:]
+                            print(f" {clean}", flush=True)
+                            mem_lines.append(clean)
+                            break
 
         if not args.dry_run:
             out_path = run_dir / "bench_memory.txt"

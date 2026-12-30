@@ -114,10 +114,11 @@ fn bench_query(mode: QueryMode) {
 
     // Warmup.
     for _ in 0..10 {
-        black_box(
-            db.query(&matchers, range, &QueryContext::unlimited())
-                .unwrap(),
-        );
+        let ctx = QueryContext::unlimited();
+        let mut cursor = db.query(&matchers, range, &ctx).unwrap();
+        while let Some((labels, samples)) = cursor.next_series().unwrap() {
+            black_box((labels, samples));
+        }
     }
 
     let mut latencies = Vec::new();
@@ -125,11 +126,12 @@ fn bench_query(mode: QueryMode) {
     let measure = Duration::from_secs(3);
     while started.elapsed() < measure {
         let t0 = Instant::now();
-        let res = db
-            .query(&matchers, range, &QueryContext::unlimited())
-            .unwrap();
+        let ctx = QueryContext::unlimited();
+        let mut cursor = db.query(&matchers, range, &ctx).unwrap();
+        while let Some((labels, samples)) = cursor.next_series().unwrap() {
+            black_box((labels, samples));
+        }
         latencies.push(t0.elapsed());
-        black_box(res);
     }
 
     let qps = latencies.len() as f64 / started.elapsed().as_secs_f64();
