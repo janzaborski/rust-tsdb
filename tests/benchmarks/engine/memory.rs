@@ -241,7 +241,7 @@ fn bench_http_allocs() {
         let qrt = QueryRuntime::build(
             &QueryConfig::builder()
                 .query_threads(NonZeroUsize::MIN)
-                .build(),
+                .build().unwrap(),
         )
         .unwrap();
         let app = router(Arc::clone(&db), ApiConfig::new(), QueryExecutor::new(&qrt));

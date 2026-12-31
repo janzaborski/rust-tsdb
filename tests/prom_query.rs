@@ -189,8 +189,13 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
     })
     .unwrap();
 
-    let short_runtime =
-        QueryRuntime::build(&QueryConfig::builder().query_lookback_ms(500).build()).unwrap();
+    let short_runtime = QueryRuntime::build(
+        &QueryConfig::builder()
+            .query_lookback_ms(500)
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
     let short = router(
         db.clone(),
         ApiConfig::new(),
@@ -220,7 +225,7 @@ async fn selector_lookback_is_configurable_for_instant_and_range_queries() {
     }
 
     let exact_runtime =
-        QueryRuntime::build(&QueryConfig::builder().query_lookback_ms(0).build()).unwrap();
+        QueryRuntime::build(&QueryConfig::builder().query_lookback_ms(0).build().unwrap()).unwrap();
     let exact = router(
         db.clone(),
         ApiConfig::new(),

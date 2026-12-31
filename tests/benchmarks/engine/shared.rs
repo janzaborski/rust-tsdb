@@ -94,7 +94,7 @@ pub(crate) fn no_auto_flush_db_config(dir: &Path, wal_config: WalConfig) -> DbCo
         .wal_config(wal_config)
         .buffer_flush_threshold_samples(huge)
         .max_buffer_samples(huge)
-        .segment_flush_interval(Duration::ZERO)
+        .segment_flush_interval(None)
         .durability(Durability::None)
         .build()
         .unwrap()

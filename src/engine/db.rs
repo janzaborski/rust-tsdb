@@ -532,17 +532,17 @@ pub(crate) struct TestDb {
 #[cfg(test)]
 impl TestDb {
     pub(crate) fn new() -> Self {
-        use std::time::Duration;
-
         let never_flush = std::num::NonZeroUsize::new(usize::MAX / 2).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let db_config = DbConfig::builder(dir.path())
             .buffer_flush_threshold_samples(never_flush)
             .max_buffer_samples(never_flush)
-            .segment_flush_interval(Duration::ZERO)
+            .segment_flush_interval(None)
             .build()
             .unwrap();
+
         let db = Db::open(db_config).unwrap();
+
         Self { db, _dir: dir }
     }
 }
@@ -994,7 +994,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = DbConfig::builder(dir.path())
             .retention(Duration::from_secs(60))
-            .segment_flush_interval(Duration::ZERO)
+            .segment_flush_interval(None)
             .build()
             .unwrap();
         let db = Db::open(config).unwrap();
@@ -1022,7 +1022,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = DbConfig::builder(dir.path())
             .retention(Duration::from_secs(60))
-            .segment_flush_interval(Duration::ZERO)
+            .segment_flush_interval(None)
             .build()
             .unwrap();
         let db = Db::open(config.clone()).unwrap();
@@ -1071,7 +1071,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = DbConfig::builder(dir.path())
             .retention(Duration::from_secs(60))
-            .segment_flush_interval(Duration::ZERO)
+            .segment_flush_interval(None)
             .build()
             .unwrap();
         let db = Db::open(config).unwrap();
@@ -1081,12 +1081,9 @@ mod tests {
         })
         .unwrap();
         db.flush().unwrap();
-        let worker = SegmentFlusher::spawn(
-            Arc::clone(&db.shared),
-            Duration::ZERO,
-            Some(Duration::from_millis(5)),
-        )
-        .unwrap();
+        let worker =
+            SegmentFlusher::spawn(Arc::clone(&db.shared), None, Some(Duration::from_millis(5)))
+                .unwrap();
         eventually("retention with an empty buffer", || {
             db.metric_snapshot()[Metric::Segments as usize] == Some(0.0)
         });
@@ -1099,7 +1096,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = DbConfig::builder(dir.path())
             .retention(Duration::from_secs(60))
-            .segment_flush_interval(Duration::ZERO)
+            .segment_flush_interval(None)
             .build()
             .unwrap();
         let db = Db::open(config).unwrap();

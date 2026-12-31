@@ -3,32 +3,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::engine::{Db, DbConfig, DbError};
-use crate::server::ServerConfig;
+use crate::engine::{Db, DbConfig};
 use crate::server::api::router;
 use crate::server::engine_metrics::run_engine_metrics;
 use crate::server::query_executor::QueryRuntime;
-
-#[derive(Error, Debug)]
-pub enum ServerError {
-    #[error(transparent)]
-    Db(#[from] DbError),
-
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-}
+use crate::server::{ServerConfig, ServerError};
 
 pub struct ServerRuntime {
     db: Arc<Db>,
     listener: TcpListener,
     router: Router,
     query_runtime: QueryRuntime,
-    engine_metrics_interval: Duration,
+    engine_metrics_interval: Option<Duration>,
 }
 
 impl ServerRuntime {
@@ -71,7 +61,6 @@ impl ServerRuntime {
             router,
             query_runtime,
             engine_metrics_interval,
-            ..
         } = self;
 
         tracing::info!("listening on {}", listener.local_addr()?);
@@ -88,11 +77,14 @@ impl ServerRuntime {
                 }
             }
         });
-        background_tasks.spawn(run_engine_metrics(
-            Arc::clone(&db),
-            engine_metrics_interval,
-            shutdown_token.clone(),
-        ));
+
+        if let Some(interval) = engine_metrics_interval {
+            background_tasks.spawn(run_engine_metrics(
+                Arc::clone(&db),
+                interval,
+                shutdown_token.clone(),
+            ));
+        }
 
         let stop_serving = {
             let shutdown_token = shutdown_token.clone();

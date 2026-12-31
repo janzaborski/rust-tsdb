@@ -9,7 +9,7 @@ use crate::engine::disk::wal::{Durability, WalConfig};
 pub const DEFAULT_BUFFER_FLUSH_THRESHOLD_SAMPLES: NonZeroUsize =
     NonZeroUsize::new(100_000).unwrap();
 pub const DEFAULT_DURABILITY: Durability = Durability::None;
-pub const DEFAULT_SEGMENT_FLUSH_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
+pub const DEFAULT_SEGMENT_FLUSH_INTERVAL: Option<Duration> = Some(Duration::from_secs(2 * 60 * 60));
 pub const DEFAULT_RETENTION_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub const DEFAULT_MAX_BUFFER_SAMPLES: NonZeroUsize = NonZeroUsize::new(400_000).unwrap();
 
@@ -19,7 +19,7 @@ pub struct DbConfig {
     pub(crate) wal_config: WalConfig,
     pub(crate) buffer_flush_threshold_samples: NonZeroUsize,
     pub(crate) durability: Durability,
-    pub(crate) segment_flush_interval: Duration,
+    pub(crate) segment_flush_interval: Option<Duration>,
     pub(crate) retention: Option<Duration>,
     pub(crate) retention_interval: Duration,
     pub(crate) max_buffer_samples: NonZeroUsize,
@@ -78,7 +78,7 @@ impl DbConfigBuilder {
         self
     }
 
-    pub fn segment_flush_interval(mut self, segment_flush_interval: Duration) -> Self {
+    pub fn segment_flush_interval(mut self, segment_flush_interval: Option<Duration>) -> Self {
         self.db_config.segment_flush_interval = segment_flush_interval;
         self
     }
@@ -104,10 +104,12 @@ impl DbConfigBuilder {
         let DbConfig {
             buffer_flush_threshold_samples,
             max_buffer_samples,
+            segment_flush_interval,
             retention,
             retention_interval,
             ..
         } = self.db_config;
+
         if let Some(duration) = retention
             && (duration.is_zero()
                 || !duration.subsec_nanos().is_multiple_of(1_000_000)
@@ -117,14 +119,23 @@ impl DbConfigBuilder {
                 "retention must be a positive whole number of milliseconds fitting in u64".into(),
             ));
         }
+
+        if segment_flush_interval.is_some_and(|d| d.is_zero()) {
+            return Err(DbError::Config(
+                "segment_flush_interval must be nonzero".into(),
+            ));
+        }
+
         if retention_interval.is_zero() {
             return Err(DbError::Config("retention_interval must be nonzero".into()));
         }
+
         if max_buffer_samples < buffer_flush_threshold_samples {
             return Err(DbError::Config(format!(
                 "max_buffer_samples ({max_buffer_samples}) must not be below buffer_flush_threshold_samples ({buffer_flush_threshold_samples})"
             )));
         }
+
         Ok(self.db_config)
     }
 }

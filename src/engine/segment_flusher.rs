@@ -16,12 +16,9 @@ pub(crate) struct SegmentFlusher {
 impl SegmentFlusher {
     pub(crate) fn spawn(
         db_shared: Arc<DbShared>,
-        segment_flush_interval: Duration,
+        segment_flush_interval: Option<Duration>,
         retention_interval: Option<Duration>,
     ) -> io::Result<Self> {
-        let segment_flush_interval =
-            (!segment_flush_interval.is_zero()).then_some(segment_flush_interval);
-
         let stop_requested = Arc::new(AtomicBool::new(false));
 
         let join_handle = thread::Builder::new().name("segment-flush".into()).spawn({
