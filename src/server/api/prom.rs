@@ -16,48 +16,57 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{
-    collections::{BTreeSet, HashMap},
-    io,
-    sync::Arc,
-};
+use std::{collections::BTreeSet, io, sync::Arc};
+
+#[derive(Deserialize)]
+pub(super) struct PromQueryParams {
+    query: Option<String>,
+    time: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
+    step: Option<String>,
+    timeout: Option<String>,
+}
 
 pub async fn instant_get(
     State(db): State<Arc<Db>>,
     State(query_executor): State<QueryExecutor>,
-    params: Result<Query<HashMap<String, String>>, QueryRejection>,
+    params: Result<Query<PromQueryParams>, QueryRejection>,
 ) -> Response {
     match params {
         Ok(Query(p)) => run(db, query_executor, p, true).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
+
 pub async fn instant_post(
     State(db): State<Arc<Db>>,
     State(query_executor): State<QueryExecutor>,
-    params: Result<Form<HashMap<String, String>>, FormRejection>,
+    params: Result<Form<PromQueryParams>, FormRejection>,
 ) -> Response {
     match params {
         Ok(Form(p)) => run(db, query_executor, p, true).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
+
 pub async fn range_get(
     State(db): State<Arc<Db>>,
     State(query_executor): State<QueryExecutor>,
-    params: Result<Query<HashMap<String, String>>, QueryRejection>,
+    params: Result<Query<PromQueryParams>, QueryRejection>,
 ) -> Response {
     match params {
         Ok(Query(p)) => run(db, query_executor, p, false).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
+
 pub async fn range_post(
     State(db): State<Arc<Db>>,
     State(query_executor): State<QueryExecutor>,
-    params: Result<Form<HashMap<String, String>>, FormRejection>,
+    params: Result<Form<PromQueryParams>, FormRejection>,
 ) -> Response {
     match params {
         Ok(Form(p)) => run(db, query_executor, p, false).await,
@@ -322,10 +331,15 @@ pub(super) fn evaluate_error(evaluate_error: &EvaluateError) -> Response {
         EvaluateError::Query(query_error_value) => query_error(query_error_value),
     }
 }
+
+fn req<'a>(opt: Option<&'a str>, k: &str) -> Result<&'a str, String> {
+    opt.ok_or_else(|| format!("missing {k}"))
+}
+
 async fn run(
     db: Arc<Db>,
     query_executor: QueryExecutor,
-    p: HashMap<String, String>,
+    p: PromQueryParams,
     instant: bool,
 ) -> Response {
     if !db.is_running() {
@@ -333,16 +347,10 @@ async fn run(
     }
 
     let params = || -> Result<_, String> {
-        let get = |k: &str| {
-            p.get(k)
-                .map(String::as_str)
-                .ok_or_else(|| format!("missing {k}"))
-        };
-
-        let expr = query::parse(get("query")?)?;
+        let expr = query::parse(req(p.query.as_deref(), "query")?)?;
 
         let (start, end, step) = if instant {
-            let t = match p.get("time") {
+            let t = match p.time.as_deref() {
                 Some(t) => query::timestamp(t)?,
                 None => unix_millis(),
             };
@@ -350,9 +358,9 @@ async fn run(
             (t, t, 1)
         } else {
             (
-                query::timestamp(get("start")?)?,
-                query::timestamp(get("end")?)?,
-                query::step(get("step")?)?,
+                query::timestamp(req(p.start.as_deref(), "start")?)?,
+                query::timestamp(req(p.end.as_deref(), "end")?)?,
+                query::step(req(p.step.as_deref(), "step")?)?,
             )
         };
 
@@ -360,7 +368,7 @@ async fn run(
             return Err("start must not exceed end".into());
         }
 
-        let timeout = match p.get("timeout") {
+        let timeout = match p.timeout.as_deref() {
             Some(timeout) => query::timeout(timeout)?,
             None => None,
         };
@@ -373,7 +381,9 @@ async fn run(
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
 
-    let lookback_ms = query_executor.query_config().query_lookback_ms;
+    let query_config = query_executor.query_config();
+    let lookback_ms = query_config.query_lookback_ms;
+    let max_query_points = query_config.max_query_points.get();
 
     match query_executor
         .run(timeout, move |query_context| {
@@ -383,8 +393,17 @@ async fn run(
                 step,
                 instant,
             };
-            let data = query::evaluate(&db, expr, evaluation_range, lookback_ms, &query_context)?;
-            Ok(success_body(&data, &query_context)?)
+
+            let body = query::evaluate_json(
+                &db,
+                expr,
+                evaluation_range,
+                lookback_ms,
+                max_query_points,
+                &query_context,
+            )?;
+
+            Ok(Bytes::from(body))
         })
         .await
     {

@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::prom::{error, evaluate_error, json_response, query_executor_error, success_body};
 use super::write::write;
-use crate::engine::{Cancelled, Db, QueryContext, SeriesResult, WriteBatch};
+use crate::engine::{Db, QueryContext, QueryCursor, QueryError, WriteBatch};
 use crate::model::{LabelSet, Matcher, MatcherOperator, Sample, TimeRange};
 use crate::query::{format_prom_float, object};
 use crate::server::query_executor::QueryExecutor;
@@ -34,6 +34,7 @@ pub(super) async fn write_json(
     Json(body): Json<Vec<WriteSeries>>,
 ) -> Response {
     let mut series = Vec::with_capacity(body.len());
+
     for s in body {
         let labels =
             match LabelSet::from_pairs(s.labels.iter().map(|(n, v)| (n.as_str(), v.as_str()))) {
@@ -47,6 +48,7 @@ pub(super) async fn write_json(
             .collect();
         series.push((labels, samples));
     }
+
     write(&db, WriteBatch { series }).await
 }
 
@@ -59,13 +61,15 @@ pub(super) async fn read(
         Ok(params) => params,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
+
     let result = query_executor
         .run(None, move |query_context| {
-            let results = db.query(&matchers, time_range, &query_context)?;
-            let data = to_matrix(results, &query_context)?;
+            let cursor = db.query(&matchers, time_range, &query_context)?;
+            let data = to_matrix(cursor, &query_context)?;
             Ok(success_body(&data, &query_context)?)
         })
         .await;
+
     match result {
         Ok(Ok(body)) => json_response(body),
         Ok(Err(evaluate_error_value)) => evaluate_error(&evaluate_error_value),
@@ -73,16 +77,19 @@ pub(super) async fn read(
     }
 }
 
-fn to_matrix(results: Vec<SeriesResult>, query_context: &QueryContext) -> Result<Value, Cancelled> {
-    let mut result = Vec::with_capacity(results.len());
-    for series in results {
+fn to_matrix(
+    mut cursor: QueryCursor<'_>,
+    query_context: &QueryContext,
+) -> Result<Value, QueryError> {
+    let mut result = Vec::with_capacity(cursor.series_count());
+
+    while let Some((labels, samples)) = cursor.next_series()? {
         query_context.check_cancelled()?;
-        let metric: Map<String, Value> = (&series.labels)
-            .into_iter()
+        let metric: Map<String, Value> = labels
+            .iter()
             .map(|(name, value)| (name.to_owned(), value.into()))
             .collect();
-        let values: Vec<Value> = series
-            .samples
+        let values: Vec<Value> = samples
             .iter()
             .map(|sample| {
                 json!([
@@ -96,6 +103,7 @@ fn to_matrix(results: Vec<SeriesResult>, query_context: &QueryContext) -> Result
             ("values", values.into()),
         ]));
     }
+
     Ok(object([
         ("resultType", "matrix".into()),
         ("result", result.into()),
@@ -106,6 +114,7 @@ fn read_params(params: HashMap<String, String>) -> Result<(Vec<Matcher>, TimeRan
     let mut start = 0;
     let mut end = u64::MAX;
     let mut matchers = Vec::new();
+
     for (name, value) in params {
         match name.as_str() {
             "start" => start = milliseconds(&name, &value)?,
@@ -114,6 +123,7 @@ fn read_params(params: HashMap<String, String>) -> Result<(Vec<Matcher>, TimeRan
             _ => matchers.push(Matcher::new(name, value, MatcherOperator::Equal)),
         }
     }
+
     Ok((matchers, TimeRange::new(start, end)))
 }
 

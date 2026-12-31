@@ -318,6 +318,7 @@ impl SharedIndex {
 
 fn intersect_in_place(a: &mut Vec<SeriesId>, b: &[SeriesId]) {
     let (mut write, mut i, mut j) = (0, 0, 0);
+
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
             Ordering::Less => i += 1,
@@ -330,11 +331,18 @@ fn intersect_in_place(a: &mut Vec<SeriesId>, b: &[SeriesId]) {
             }
         }
     }
+
     a.truncate(write);
 }
 
 fn subtract_in_place(a: &mut Vec<SeriesId>, b: &[SeriesId]) {
-    let (mut write, mut i, mut j) = (0, 0, 0);
+    if a.is_empty() || b.is_empty() || a[a.len() - 1] < b[0] || b[b.len() - 1] < a[0] {
+        return;
+    }
+
+    let start = a.partition_point(|id| *id < b[0]);
+    let (mut write, mut i, mut j) = (start, start, 0);
+
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
             Ordering::Less => {
@@ -349,6 +357,7 @@ fn subtract_in_place(a: &mut Vec<SeriesId>, b: &[SeriesId]) {
             }
         }
     }
+
     let tail = a.len() - i;
     a.copy_within(i.., write);
     a.truncate(write + tail);

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::engine::disk::segment::SegmentStore;
 use crate::engine::disk::wal::{AppendError, Durability, Lsn, ReplaySink, Wal, WalWriter};
@@ -9,12 +9,10 @@ use crate::engine::metrics::{EngineMetrics, Metric, Snapshot, unix_millis};
 use crate::engine::segment_flusher::SegmentFlusher;
 use crate::engine::state::{DbStateManager, Read, Write};
 use crate::engine::{
-    DbConfig, DbError, DbState, Index, QueryContext, QueryError, Series, SharedIndex, StorageError,
-    WriteError,
+    DbConfig, DbError, DbState, Index, QueryContext, QueryCursor, QueryError, Series, SharedIndex,
+    StorageError, WriteError,
 };
 use crate::model::{LabelSet, Matcher, Sample, SeriesId, TimeRange};
-
-const RETENTION_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteBatch {
@@ -28,12 +26,6 @@ impl WriteBatch {
             .map(|(_, samples)| samples.len() as u64)
             .sum()
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeriesResult {
-    pub labels: LabelSet,
-    pub samples: Vec<Sample>,
 }
 
 pub(crate) struct DbShared {
@@ -61,18 +53,20 @@ pub struct Db {
 impl Db {
     pub fn open(db_config: DbConfig) -> Result<Self, DbError> {
         let DbConfig {
-            data_dir,
+            segment_store_config,
             wal_config,
             buffer_flush_threshold_samples,
             durability,
             segment_flush_interval,
             retention,
+            retention_interval,
             max_buffer_samples,
         } = db_config;
 
         let metrics = Arc::new(EngineMetrics::default());
         let mut index = Index::new();
-        let (disk, latest) = SegmentStore::open(&data_dir, &mut index, Arc::clone(&metrics))?;
+        let (disk, latest) =
+            SegmentStore::open(segment_store_config, &mut index, Arc::clone(&metrics))?;
 
         for (id, timestamp) in latest {
             if let Some(series) = index.get(id) {
@@ -131,7 +125,7 @@ impl Db {
         let segment_flusher = SegmentFlusher::spawn(
             Arc::clone(&shared),
             segment_flush_interval,
-            retention.map(|_| RETENTION_INTERVAL),
+            retention.map(|_| retention_interval),
         )
         .map_err(StorageError::Io)?;
 
@@ -155,12 +149,12 @@ impl Db {
         self.shared.wait(lsn).await;
     }
 
-    pub fn query(
-        &self,
+    pub fn query<'a>(
+        &'a self,
         matchers: &[Matcher],
         range: TimeRange,
-        query_context: &QueryContext,
-    ) -> Result<Vec<SeriesResult>, QueryError> {
+        query_context: &'a QueryContext,
+    ) -> Result<QueryCursor<'a>, QueryError> {
         self.shared.query(matchers, range, query_context)
     }
 
@@ -327,6 +321,7 @@ impl DbShared {
                 self.index.remove_unbuffered(candidates);
             }
         }
+
         Ok(())
     }
 
@@ -438,81 +433,63 @@ impl DbShared {
             .collect()
     }
 
-    fn query(
-        &self,
+    fn query<'a>(
+        &'a self,
         matchers: &[Matcher],
         range: TimeRange,
-        query_context: &QueryContext,
-    ) -> Result<Vec<SeriesResult>, QueryError> {
-        let started = Instant::now();
-
-        let result = self.query_range(matchers, range, query_context, self.retention_cutoff());
-
-        self.metrics.time(Metric::QueryTime, started.elapsed());
-        self.metrics.add(Metric::Queries, 1);
-
-        match &result {
-            Ok(series) => {
-                self.metrics.add(Metric::Matched, series.len() as u64);
-                self.metrics.add(
-                    Metric::Returned,
-                    series.iter().map(|s| s.samples.len() as u64).sum(),
-                );
-            }
-            Err(_) => self.metrics.add(Metric::QueryErrors, 1),
-        }
-        result
+        query_context: &'a QueryContext,
+    ) -> Result<QueryCursor<'a>, QueryError> {
+        self.query_range(matchers, range, query_context, self.retention_cutoff())
     }
 
-    fn query_range(
-        &self,
+    fn query_range<'a>(
+        &'a self,
         matchers: &[Matcher],
         mut range: TimeRange,
-        query_context: &QueryContext,
+        query_context: &'a QueryContext,
         cutoff: Option<u64>,
-    ) -> Result<Vec<SeriesResult>, QueryError> {
+    ) -> Result<QueryCursor<'a>, QueryError> {
+        let started = Instant::now();
+        let fail = |err: QueryError| {
+            self.metrics.time(Metric::QueryTime, started.elapsed());
+            self.metrics.add(Metric::Queries, 1);
+            self.metrics.add(Metric::QueryErrors, 1);
+            Err(err)
+        };
+
         if range.start > range.end {
-            return Err(QueryError::InvalidTimeRange {
+            return fail(QueryError::InvalidTimeRange {
                 start: range.start,
                 end: range.end,
             });
         }
 
-        let disk = self.db_state.lock_if_running(Read(&self.disk))?;
+        let disk = match self.db_state.lock_if_running(Read(&self.disk)) {
+            Ok(disk) => disk,
+            Err(state) => return fail(state.into()),
+        };
+
+        if let Err(cancelled) = query_context.check_cancelled() {
+            return fail(cancelled.into());
+        }
+
         if let Some(cutoff) = cutoff {
             if range.end < cutoff {
-                query_context.check_cancelled()?;
-                return Ok(Vec::new());
+                return Ok(QueryCursor::empty(&self.metrics, query_context, started));
             }
             range.start = range.start.max(cutoff);
         }
 
         let series = self.index.series(matchers);
-        let ids: Vec<SeriesId> = series.iter().map(|s| s.id).collect();
-        let mut disk_samples = disk.read(&ids, range, query_context)?;
-        let mut out = Vec::with_capacity(series.len());
 
-        for (step_idx, series) in series.into_iter().enumerate() {
-            if step_idx.is_multiple_of(256) {
-                query_context.check_cancelled()?;
-            }
-
-            let mut samples = disk_samples.remove(&series.id).unwrap_or_default();
-
-            {
-                let state = series.lock();
-                let buffered = state.range(range);
-                query_context.add_loaded_samples(buffered.len())?;
-                samples.extend_from_slice(buffered);
-            }
-
-            out.push(SeriesResult {
-                labels: LabelSet::clone(&series.labels),
-                samples,
-            });
-        }
-
-        Ok(out)
+        Ok(QueryCursor::new(
+            &self.metrics,
+            Some(disk),
+            range,
+            query_context,
+            series,
+            started,
+        ))
     }
 
     fn db_state(&self) -> DbState {
@@ -555,17 +532,17 @@ pub(crate) struct TestDb {
 #[cfg(test)]
 impl TestDb {
     pub(crate) fn new() -> Self {
-        use std::time::Duration;
-
         let never_flush = std::num::NonZeroUsize::new(usize::MAX / 2).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let db_config = DbConfig::builder(dir.path())
             .buffer_flush_threshold_samples(never_flush)
             .max_buffer_samples(never_flush)
-            .segment_flush_interval(Duration::ZERO)
+            .segment_flush_interval(None)
             .build()
             .unwrap();
+
         let db = Db::open(db_config).unwrap();
+
         Self { db, _dir: dir }
     }
 }
@@ -587,7 +564,7 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::*;
-    use crate::engine::DEFAULT_MAX_BUFFER_SAMPLES;
+    use crate::engine::{DEFAULT_MAX_BUFFER_SAMPLES, SeriesResult};
 
     /// Waits for something the background flusher does, failing after a few seconds.
     /// Writes no longer flush themselves, so their effects are only eventual.
@@ -664,14 +641,16 @@ mod tests {
         .unwrap();
         assert_eq!(
             db.query(&[], TimeRange::new(150, 300), &QueryContext::unlimited())
+                .unwrap()
+                .collect()
                 .unwrap(),
             vec![
                 SeriesResult {
-                    labels: labels("a"),
+                    labels: Arc::new(labels("a")),
                     samples: vec![Sample::new(200, 2.0), Sample::new(300, 4.0)],
                 },
                 SeriesResult {
-                    labels: labels("b"),
+                    labels: Arc::new(labels("b")),
                     samples: vec![Sample::new(150, 3.0)],
                 },
             ]
@@ -681,14 +660,16 @@ mod tests {
         let db = Db::open(db_config(&dir.0, 3)).unwrap();
         assert_eq!(
             db.query(&[], TimeRange::new(300, 300), &QueryContext::unlimited())
+                .unwrap()
+                .collect()
                 .unwrap(),
             vec![
                 SeriesResult {
-                    labels: labels("a"),
+                    labels: Arc::new(labels("a")),
                     samples: vec![Sample::new(300, 4.0)],
                 },
                 SeriesResult {
-                    labels: labels("b"),
+                    labels: Arc::new(labels("b")),
                     samples: vec![],
                 },
             ]
@@ -706,6 +687,8 @@ mod tests {
         let db = Db::open(db_config(&dir.0, 3)).unwrap();
         assert_eq!(
             db.query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+                .unwrap()
+                .collect()
                 .unwrap()[0]
                 .samples,
             vec![
@@ -733,6 +716,8 @@ mod tests {
         let db = Db::open(db_config(&dir.0, 1)).unwrap();
         assert_eq!(
             db.query(&[], TimeRange::new(0, 1), &QueryContext::unlimited())
+                .unwrap()
+                .collect()
                 .unwrap()
                 .len(),
             1
@@ -819,6 +804,8 @@ mod tests {
         let db = Db::open(db_config(&dir.0, 100)).unwrap();
         assert_eq!(
             db.query(&[], TimeRange::new(0, 2), &QueryContext::unlimited())
+                .unwrap()
+                .collect()
                 .unwrap()[0]
                 .samples,
             vec![Sample::new(1, 1.0)]
@@ -860,9 +847,11 @@ mod tests {
 
         assert_eq!(
             db.query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+                .unwrap()
+                .collect()
                 .unwrap(),
             vec![SeriesResult {
-                labels: labels("cpu"),
+                labels: Arc::new(labels("cpu")),
                 samples,
             }]
         );
@@ -893,6 +882,8 @@ mod tests {
         ));
         assert_eq!(
             db.query(&[], TimeRange::new(100, 100), &QueryContext::unlimited())
+                .unwrap()
+                .collect()
                 .unwrap()[0]
                 .samples,
             vec![Sample::new(100, 1.0)]
@@ -944,6 +935,8 @@ mod tests {
         assert_eq!(db.shared.buffered_samples.load(Ordering::Relaxed), 0);
         let series = db
             .query(&[], TimeRange::new(1, 64), &QueryContext::unlimited())
+            .unwrap()
+            .collect()
             .unwrap();
         assert_eq!(series.iter().map(|s| s.samples.len()).sum::<usize>(), 128);
     }
@@ -976,6 +969,8 @@ mod tests {
             db.shared
                 .query_range(&[], TimeRange::new(0, end), &ctx, Some(cutoff))
                 .unwrap()
+                .collect()
+                .unwrap()
         };
         assert!(read(100, 99, 0).is_empty());
         for (cutoff, end, expected) in [
@@ -999,7 +994,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = DbConfig::builder(dir.path())
             .retention(Duration::from_secs(60))
-            .segment_flush_interval(Duration::ZERO)
+            .segment_flush_interval(None)
             .build()
             .unwrap();
         let db = Db::open(config).unwrap();
@@ -1027,7 +1022,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = DbConfig::builder(dir.path())
             .retention(Duration::from_secs(60))
-            .segment_flush_interval(Duration::ZERO)
+            .segment_flush_interval(None)
             .build()
             .unwrap();
         let db = Db::open(config.clone()).unwrap();
@@ -1056,6 +1051,8 @@ mod tests {
         let check = |db: &Db| {
             let rows = db
                 .query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+                .unwrap()
+                .collect()
                 .unwrap();
             assert_eq!(rows.len(), 2);
             for row in rows {
@@ -1074,7 +1071,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = DbConfig::builder(dir.path())
             .retention(Duration::from_secs(60))
-            .segment_flush_interval(Duration::ZERO)
+            .segment_flush_interval(None)
             .build()
             .unwrap();
         let db = Db::open(config).unwrap();
@@ -1084,12 +1081,9 @@ mod tests {
         })
         .unwrap();
         db.flush().unwrap();
-        let worker = SegmentFlusher::spawn(
-            Arc::clone(&db.shared),
-            Duration::ZERO,
-            Some(Duration::from_millis(5)),
-        )
-        .unwrap();
+        let worker =
+            SegmentFlusher::spawn(Arc::clone(&db.shared), None, Some(Duration::from_millis(5)))
+                .unwrap();
         eventually("retention with an empty buffer", || {
             db.metric_snapshot()[Metric::Segments as usize] == Some(0.0)
         });
@@ -1102,7 +1096,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = DbConfig::builder(dir.path())
             .retention(Duration::from_secs(60))
-            .segment_flush_interval(Duration::ZERO)
+            .segment_flush_interval(None)
             .build()
             .unwrap();
         let db = Db::open(config).unwrap();
@@ -1126,6 +1120,8 @@ mod tests {
                 for _ in 0..64 {
                     let result = db
                         .query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+                        .unwrap()
+                        .collect()
                         .unwrap();
                     assert_eq!(result[0].samples.len(), 1);
                 }
@@ -1174,6 +1170,8 @@ mod tests {
                     start.wait();
                     for _ in 0..256 {
                         db.query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+                            .unwrap()
+                            .collect()
                             .unwrap();
                         thread::yield_now();
                     }
@@ -1183,6 +1181,8 @@ mod tests {
 
         let result = db
             .query(&[], TimeRange::new(0, u64::MAX), &QueryContext::unlimited())
+            .unwrap()
+            .collect()
             .unwrap();
         assert_eq!(result.len(), 1024);
         assert!(result.iter().all(|series| series.samples == samples));

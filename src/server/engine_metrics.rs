@@ -11,7 +11,7 @@ use crate::{
 };
 use Metric::*;
 
-pub const DEFAULT_ENGINE_METRICS_INTERVAL: Duration = Duration::from_secs(10);
+pub const DEFAULT_ENGINE_METRICS_INTERVAL: Option<Duration> = Some(Duration::from_secs(10));
 
 /// Renders a snapshot in the Prometheus text exposition format, for `/metrics`.
 pub(crate) fn render_engine_metrics(snapshot: &Snapshot) -> String {

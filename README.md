@@ -1,6 +1,6 @@
 # rust-tsdb
 
-A time series database written in rust as an engineering thesis.
+A time series database written in Rust as an engineering thesis.
 
 Example usage:
 
@@ -11,8 +11,9 @@ cargo run -- --data-dir ./data --buffer-flush-threshold-samples 10000
 ## Configuration
 
 All settings are command-line flags. Run `cargo run -- --help` for the full list
-with descriptions and defaults. Durations accept values such as `250ms`, `10s`
-or `5m`; sizes are given in bytes. Settings that must be positive reject `0`.
+with descriptions and defaults. Durations accept values such as `250ms`, `10s`,
+or `5m`; sizes are given in bytes. Settings that must be positive reject `0`,
+and disableable durations accept `none`.
 
 The most commonly changed flags:
 
@@ -20,18 +21,21 @@ The most commonly changed flags:
 | --- | --- | --- |
 | `--listen` | `127.0.0.1:9090` | Address and port to serve HTTP on |
 | `--data-dir` | `./data` | Directory for data segments |
-| `--retention` | disabled | Maximum age of samples visible to queries, e.g. `7d`. Fully expired segments are deleted. |
+| `--retention` | disabled | Maximum age of samples visible to queries, e.g. `7d`; fully expired segments are deleted |
 | `--wal-dir` | `<data-dir>/wal` | Directory for the write-ahead log |
 | `--buffer-flush-threshold-samples` | `100000` | In-memory samples that trigger a flush to a data segment |
-| --segment-flush-interval | 2h | Longest time samples stay only in memory and the WAL; 0 flushes only when the buffer is full |
+| `--segment-flush-interval` | `2h` | Longest time samples stay only in memory and the WAL; `none` flushes only when the buffer is full |
+| `--segment-mmap-cache-size` | `1024` | Maximum number of memory-mapped data segments kept open in the read cache |
 | `--durability` | `none` | What a write waits for before it is acknowledged: `none` or `written` |
-| --max-buffer-samples | 400000 | Buffered samples above which writes get 503 with Retry-After until a flush catches up |
-| `--query-lookback` | `5m` | Maximum age of a sample for plain metric selectors |
-| `--engine-metrics-interval` | `10s` | Interval between stored engine snapshots; `0` disables them |
-| `--query-threads` | half the CPUs, at least 1 | Worker threads that run queries, separate from those serving HTTP |
-| --max-queued-queries | 64 | Queries that may wait for a query thread; more get 503 |
-| `--query-timeout` | `0s` | Longest a query may run once it has a thread; slower ones get `503` with `errorType: "timeout"`. `0` sets no limit |
+| `--max-buffer-samples` | `400000` | Buffered samples above which writes get `503` with `Retry-After` until a flush catches up |
+| `--query-lookback` | `5m` | Maximum age of a sample for plain metric selectors; `0` requires an exact timestamp match |
+| `--engine-metrics-interval` | `10s` | Interval between stored engine snapshots; `none` disables them |
+| `--query-threads` | half the CPUs, at least `1` | Worker threads that run queries, separate from those serving HTTP |
+| `--max-queued-queries` | `64` | Queries that may wait for a query thread; more get `503` |
+| `--query-queue-timeout` | `10s` | Longest a query may wait for a query thread; longer ones get `503`. `none` waits as long as the client does |
+| `--query-timeout` | `none` | Longest a query may run once it has a thread; slower ones get `503` with `errorType: "timeout"`. `none` sets no limit |
 | `--max-query-samples` | `50000000` | Samples one query may load, 16 bytes each; a larger query gets `422` |
+| `--max-query-points` | `1000000` | Result points one query may return in its response; a larger query gets `422` |
 | `--max-request-body-bytes` | `16777216` (16 MiB) | Largest request body on any endpoint, as received |
 | `--max-decompressed-body-bytes` | `33554432` (32 MiB) | Largest remote-write body after snappy decompression |
 
@@ -119,7 +123,7 @@ The buffer threshold triggers a flush and can be exceeded during concurrent
 writes. Process memory, CPU, and thread metrics are collected on Linux.
 
 Use `--engine-metrics-interval` (for example `30s`) to adjust the cadence, or
-set it to `0` to disable stored snapshots. If a snapshot interval exceeds the
+set it to `none` to disable stored snapshots. If a snapshot interval exceeds the
 query lookback, increase `--query-lookback` to avoid gaps between samples.
 Metric history follows the database's retention setting. External monitors can scrape the live endpoint at
 `http://localhost:8080/metrics` in Compose, including when snapshots are disabled.

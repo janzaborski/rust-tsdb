@@ -2,7 +2,7 @@ use crate::{
     engine::{Cancelled, Db, QueryContext, QueryError},
     model::{Matcher, MatcherOperator, Sample, TimeRange},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::time::Duration;
 
 #[cfg(test)]
@@ -263,30 +263,38 @@ fn parse_selector<'a>(
         }
 
         let mut chars = rest.char_indices().skip(1);
-        let mut value = String::new();
-        let mut consumed = None;
+        let mut escaped: Option<String> = None;
+        let mut end_quote = None;
 
         while let Some((i, c)) = chars.next() {
             match c {
                 '"' => {
-                    consumed = Some(i + 1);
+                    end_quote = Some(i);
                     break;
                 }
-                '\\' => value.push(match chars.next().map(|(_, c)| c) {
-                    Some('n') => '\n',
-                    Some('r') => '\r',
-                    Some('t') => '\t',
-                    Some('\\') => '\\',
-                    Some('"') => '"',
-                    _ => return Err(format!("at byte {pos}: unsupported escape")),
-                }),
+                '\\' => {
+                    let buf = escaped.get_or_insert_with(|| rest[1..i].to_owned());
+                    buf.push(match chars.next().map(|(_, c)| c) {
+                        Some('n') => '\n',
+                        Some('r') => '\r',
+                        Some('t') => '\t',
+                        Some('\\') => '\\',
+                        Some('"') => '"',
+                        _ => return Err(format!("at byte {pos}: unsupported escape")),
+                    });
+                }
                 c if c.is_control() => return Err(format!("at byte {pos}: control character")),
-                c => value.push(c),
+                c => {
+                    if let Some(buf) = &mut escaped {
+                        buf.push(c);
+                    }
+                }
             }
         }
 
-        rest =
-            rest[consumed.ok_or_else(|| format!("at byte {pos}: unclosed string"))?..].trim_start();
+        let end_quote = end_quote.ok_or_else(|| format!("at byte {pos}: unclosed string"))?;
+        let value = escaped.unwrap_or_else(|| rest[1..end_quote].to_owned());
+        rest = rest[end_quote + 1..].trim_start();
 
         labels.push((key.to_owned(), value));
 
@@ -433,13 +441,32 @@ pub(crate) struct EvaluationRange {
     pub(crate) instant: bool,
 }
 
-pub(crate) fn evaluate(
+pub(crate) fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(
+        fields
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect(),
+    )
+}
+
+pub(crate) fn format_prom_float(value: f64) -> String {
+    match value {
+        f64::INFINITY => "+Inf".to_owned(),
+        f64::NEG_INFINITY => "-Inf".to_owned(),
+        v if v.is_nan() => "NaN".to_owned(),
+        v => v.to_string(),
+    }
+}
+
+pub(crate) fn evaluate_json(
     db: &Db,
     expr: Expr,
     evaluation_range: EvaluationRange,
     lookback_ms: u64,
+    max_points: usize,
     query_context: &QueryContext,
-) -> Result<Value, EvaluateError> {
+) -> Result<Vec<u8>, EvaluateError> {
     let EvaluationRange {
         start,
         end,
@@ -462,16 +489,53 @@ pub(crate) fn evaluate(
     }
 
     let times = || (0..count).map(|k| start + k * step);
-    let mut result = Vec::new();
+    let mut int_buf = itoa::Buffer::new();
+    let mut float_buf = ryu::Buffer::new();
 
     match expr {
         Expr::Scalar(v) => {
+            let mut val_buf = [0u8; 32];
+            let formatted = format_prom_float_str(&mut int_buf, &mut float_buf, v).as_bytes();
+            let val_len = formatted.len();
+            val_buf[..val_len].copy_from_slice(formatted);
+            let val_bytes = &val_buf[..val_len];
+
             if instant {
-                return Ok(
-                    json!({"resultType":"scalar","result":[start as f64/1000.0,format_prom_float(v)]}),
+                let mut buf = Vec::with_capacity(128);
+                buf.extend_from_slice(
+                    br#"{"status":"success","data":{"resultType":"scalar","result":["#,
                 );
+                write_timestamp_secs(&mut buf, &mut int_buf, start);
+                buf.extend_from_slice(b",\"");
+                buf.extend_from_slice(val_bytes);
+                buf.extend_from_slice(b"\"]}}");
+                return Ok(buf);
             }
-            result.push(json!({"metric":{},"values":times().map(|t| json!([t as f64/1000.0,v.to_string()])).collect::<Vec<_>>()}));
+
+            let cap = 96usize
+                .saturating_add((count as usize).saturating_mul(24))
+                .min(4 << 20);
+            let mut buf = Vec::with_capacity(cap);
+            buf.extend_from_slice(
+             br#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":["#,
+         );
+
+            for (step_idx, t) in times().enumerate() {
+                if step_idx.is_multiple_of(256) {
+                    query_context.check_cancelled()?;
+                }
+                if step_idx > 0 {
+                    buf.push(b',');
+                }
+                buf.push(b'[');
+                write_timestamp_secs(&mut buf, &mut int_buf, t);
+                buf.extend_from_slice(b",\"");
+                buf.extend_from_slice(val_bytes);
+                buf.extend_from_slice(b"\"]");
+            }
+
+            buf.extend_from_slice(b"]}]}}");
+            Ok(buf)
         }
         expr => {
             let (selector, window) = match expr {
@@ -483,31 +547,76 @@ pub(crate) fn evaluate(
                 } => (selector, Some((function, duration))),
                 Expr::Scalar(_) => unreachable!(),
             };
+
             let lookback = window.map_or(lookback_ms, |(_, duration)| duration);
-            let series = db.query(
+            let mut cursor = db.query(
                 &selector.index_matchers(),
                 TimeRange::new(start.saturating_sub(lookback), end),
                 query_context,
             )?;
-            let mut points = 0;
-            for s in series {
+            let series_count = cursor.series_count();
+
+            let mut ts_bytes = Vec::new();
+            let mut ts_ends = Vec::new();
+            if !instant && series_count > 1 {
+                ts_bytes.reserve((count as usize).saturating_mul(16));
+                ts_ends.reserve(count as usize);
+                for t in times() {
+                    ts_bytes.extend_from_slice(b",[");
+                    write_timestamp_secs(&mut ts_bytes, &mut int_buf, t);
+                    ts_bytes.extend_from_slice(b",\"");
+                    ts_ends.push(ts_bytes.len());
+                }
+            }
+
+            let est_points = if instant {
+                series_count
+            } else {
+                series_count
+                    .saturating_mul((count as usize).min(256))
+                    .min(1_000_000)
+            };
+            let cap = 96usize
+                .saturating_add(series_count.saturating_mul(96))
+                .saturating_add(est_points.saturating_mul(20))
+                .min(4 << 20);
+            let mut buf = Vec::with_capacity(cap);
+
+            if instant {
+                buf.extend_from_slice(
+                    br#"{"status":"success","data":{"resultType":"vector","result":["#,
+                );
+            } else {
+                buf.extend_from_slice(
+                    br#"{"status":"success","data":{"resultType":"matrix","result":["#,
+                );
+            }
+
+            let mut points = 0usize;
+            let mut wrote_any_series = false;
+
+            while let Some((labels, samples)) = cursor.next_series()? {
                 query_context.check_cancelled()?;
 
                 let (mut first, mut end) = (0, 0);
                 let mut previous = None;
-                let mut values = Vec::new();
+                let mut wrote_header = false;
+                let mut last_val_bits: Option<u64> = None;
+                let mut last_val_buf = [0u8; 32];
+                let mut last_val_len = 0usize;
+
                 for (step_idx, t) in times().enumerate() {
                     if step_idx.is_multiple_of(256) {
                         query_context.check_cancelled()?;
                     }
 
-                    while end < s.samples.len() && s.samples[end].timestamp <= t {
+                    while end < samples.len() && samples[end].timestamp <= t {
                         end += 1;
                     }
 
                     let value = if let Some((function, duration)) = window {
                         if let Some(lower) = t.checked_sub(duration) {
-                            while first < end && s.samples[first].timestamp <= lower {
+                            while first < end && samples[first].timestamp <= lower {
                                 first += 1;
                             }
                         }
@@ -519,73 +628,187 @@ pub(crate) fn evaluate(
                         let bounds = (first, end);
                         let value = match previous {
                             Some((old, value)) if old == bounds => value,
-                            _ => function.evaluate(&s.samples[first..end]),
+                            _ => function.evaluate(&samples[first..end]),
                         };
 
                         previous = Some((bounds, value));
-
-                        format_prom_float(value)
+                        value
                     } else {
-                        if end == 0 || s.samples[end - 1].timestamp < t.saturating_sub(lookback) {
+                        if end == 0 || samples[end - 1].timestamp < t.saturating_sub(lookback) {
                             continue;
                         }
-                        format_prom_float(s.samples[end - 1].value)
+                        samples[end - 1].value
                     };
 
                     points += 1;
-                    if points > 1_000_000 {
-                        return Err(EvaluateError::TooMuchData(
-                            "query exceeds 1000000 result points".into(),
-                        ));
+                    if points > max_points {
+                        return Err(EvaluateError::TooMuchData(format!(
+                            "query exceeds {max_points} result points"
+                        )));
                     }
 
-                    values.push(json!([t as f64 / 1000.0, value]));
+                    let first_point = !wrote_header;
+                    if first_point {
+                        if wrote_any_series {
+                            buf.push(b',');
+                        }
+                        buf.extend_from_slice(br#"{"metric":{"#);
+                        let mut first_label = true;
+                        for (key, val) in labels.iter() {
+                            if window.is_some() && key == "__name__" {
+                                continue;
+                            }
+                            if !first_label {
+                                buf.push(b',');
+                            }
+                            first_label = false;
+                            write_json_str(&mut buf, key);
+                            buf.push(b':');
+                            write_json_str(&mut buf, val);
+                        }
+                        if instant {
+                            buf.extend_from_slice(br#"},"value":"#);
+                        } else {
+                            buf.extend_from_slice(br#"},"values":["#);
+                        }
+                        wrote_header = true;
+                        wrote_any_series = true;
+                    }
+
+                    if !ts_ends.is_empty() {
+                        let start_off = if step_idx == 0 {
+                            0
+                        } else {
+                            ts_ends[step_idx - 1]
+                        };
+                        let end_off = ts_ends[step_idx];
+                        let prefix = &ts_bytes[start_off + usize::from(first_point)..end_off];
+                        buf.extend_from_slice(prefix);
+                    } else {
+                        if !first_point {
+                            buf.push(b',');
+                        }
+                        buf.push(b'[');
+                        write_timestamp_secs(&mut buf, &mut int_buf, t);
+                        buf.extend_from_slice(b",\"");
+                    }
+
+                    let bits = value.to_bits();
+                    if last_val_bits != Some(bits) {
+                        let formatted =
+                            format_prom_float_str(&mut int_buf, &mut float_buf, value).as_bytes();
+                        let n = formatted.len();
+                        last_val_buf[..n].copy_from_slice(formatted);
+                        last_val_buf[n] = b'"';
+                        last_val_buf[n + 1] = b']';
+                        last_val_len = n + 2;
+                        last_val_bits = Some(bits);
+                    }
+                    buf.extend_from_slice(&last_val_buf[..last_val_len]);
+
+                    if instant {
+                        break;
+                    }
                 }
 
-                if values.is_empty() {
-                    continue;
+                if wrote_header {
+                    if instant {
+                        buf.push(b'}');
+                    } else {
+                        buf.extend_from_slice(b"]}");
+                    }
                 }
+            }
 
-                let metric: serde_json::Map<String, Value> = s
-                    .labels
-                    .iter()
-                    .filter(|(key, _)| window.is_none() || *key != "__name__")
-                    .map(|(key, value)| (key.into(), json!(value)))
-                    .collect();
+            buf.extend_from_slice(b"]}}");
+            Ok(buf)
+        }
+    }
+}
 
-                result.push(if instant {
-                    object([("metric", metric.into()), ("value", values.swap_remove(0))])
-                } else {
-                    object([("metric", metric.into()), ("values", values.into())])
-                });
+fn format_prom_float_str<'a>(
+    int_buf: &'a mut itoa::Buffer,
+    float_buf: &'a mut ryu::Buffer,
+    value: f64,
+) -> &'a str {
+    const MAX_EXACT_INT: f64 = (1_u64 << 53) as f64;
+    let as_int = value as i64;
+    if (as_int as f64) == value && value.abs() <= MAX_EXACT_INT {
+        if as_int == 0 && value.is_sign_negative() {
+            return "-0";
+        }
+        return int_buf.format(as_int);
+    }
+    if value.is_nan() {
+        "NaN"
+    } else if value == f64::INFINITY {
+        "+Inf"
+    } else if value == f64::NEG_INFINITY {
+        "-Inf"
+    } else {
+        let s = float_buf.format_finite(value);
+        s.strip_suffix(".0").unwrap_or(s)
+    }
+}
+
+fn write_timestamp_secs(buf: &mut Vec<u8>, int_buf: &mut itoa::Buffer, ms: u64) {
+    buf.extend_from_slice(int_buf.format(ms / 1000).as_bytes());
+    let rem = (ms % 1000) as usize;
+    buf.push(b'.');
+    if rem == 0 {
+        buf.push(b'0');
+    } else {
+        buf.push(b'0' + (rem / 100) as u8);
+        if rem % 100 != 0 {
+            buf.push(b'0' + ((rem / 10) % 10) as u8);
+            if rem % 10 != 0 {
+                buf.push(b'0' + (rem % 10) as u8);
             }
         }
     }
-
-    let result_type = if instant { "vector" } else { "matrix" };
-
-    Ok(object([
-        ("resultType", result_type.into()),
-        ("result", result.into()),
-    ]))
 }
 
-pub(crate) fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::Object(
-        fields
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect(),
-    )
-}
-
-pub(crate) fn format_prom_float(value: f64) -> String {
-    match value {
-        f64::INFINITY => "+Inf".to_owned(),
-        f64::NEG_INFINITY => "-Inf".to_owned(),
-        v if v.is_nan() => "NaN".to_owned(),
-        v => v.to_string(),
+fn write_json_str(buf: &mut Vec<u8>, s: &str) {
+    buf.push(b'"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            b'\x08' => b"\\b",
+            b'\x0c' => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    buf.extend_from_slice(&bytes[start..i]);
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                buf.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            buf.extend_from_slice(&bytes[start..i]);
+        }
+        buf.extend_from_slice(esc);
+        start = i + 1;
     }
+    if start < bytes.len() {
+        buf.extend_from_slice(&bytes[start..]);
+    }
+    buf.push(b'"');
 }
 
 #[cfg(test)]
@@ -596,6 +819,9 @@ mod tests {
         engine::db::TestDb,
         model::{LabelSet, Sample},
     };
+
+    use serde_json::json;
+
     fn evaluate(
         db: &Db,
         expr: Expr,
@@ -604,7 +830,7 @@ mod tests {
         step: u64,
         instant: bool,
     ) -> Result<Value, EvaluateError> {
-        super::evaluate(
+        let bytes = super::evaluate_json(
             db,
             expr,
             EvaluationRange {
@@ -614,8 +840,14 @@ mod tests {
                 instant,
             },
             crate::DEFAULT_QUERY_LOOKBACK_MS,
+            crate::DEFAULT_MAX_QUERY_POINTS.get(),
             &QueryContext::unlimited(),
-        )
+        )?;
+
+        let response: Value = serde_json::from_slice(&bytes).expect("valid JSON response");
+        assert_eq!(response["status"], "success");
+
+        Ok(response["data"].clone())
     }
 
     #[test]

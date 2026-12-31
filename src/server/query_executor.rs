@@ -29,10 +29,6 @@ struct QuerySlot {
     _running: OwnedSemaphorePermit,
 }
 
-fn limit(timeout: Duration) -> Option<Duration> {
-    (!timeout.is_zero()).then_some(timeout)
-}
-
 impl QuerySlots {
     fn new(query_config: &QueryConfig) -> Self {
         let query_threads = query_config.query_threads.get();
@@ -41,7 +37,7 @@ impl QuerySlots {
         Self {
             admitted: Arc::new(Semaphore::new(admitted.min(Semaphore::MAX_PERMITS))),
             running: Arc::new(Semaphore::new(query_threads)),
-            queue_timeout: limit(query_config.query_queue_timeout),
+            queue_timeout: query_config.query_queue_timeout,
         }
     }
 
@@ -190,7 +186,7 @@ impl QueryExecutor {
 
         let query_timeout = requested_timeout
             .into_iter()
-            .chain(limit(self.query_config.query_timeout))
+            .chain(self.query_config.query_timeout)
             .min();
 
         let joined = match query_timeout {

@@ -50,7 +50,7 @@ impl Server {
                 "--durability",
                 durability,
                 "--engine-metrics-interval",
-                "0",
+                "none",
             ])
             .args(extra)
             .env("RUST_LOG", "tsdb=info")

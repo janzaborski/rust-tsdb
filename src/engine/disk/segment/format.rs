@@ -8,7 +8,7 @@ use crate::engine::disk::wal::CodecError;
 use crate::engine::disk::wal::format::codec::{
     Reader, decode_labels, encode_labels, encoded_label_len,
 };
-use crate::engine::{Index, StorageError};
+use crate::engine::{Index, QueryContext, QueryError, StorageError};
 use crate::model::{LabelSet, Sample, SeriesId, TimeRange};
 
 const MAGIC: &[u8; 8] = b"tsdb67\0\0";
@@ -20,7 +20,7 @@ const MAX_DIRECTORY_BYTES: usize = 128 * 1024 * 1024;
 const DESCRIPTOR_LEN: usize = 32;
 const MAX_SAMPLES: usize = 1024;
 const SAMPLE_BYTES: usize = 16;
-pub(super) const MAX_BLOCK_BYTES: usize = MAX_SAMPLES * SAMPLE_BYTES;
+const MAX_BLOCK_BYTES: usize = MAX_SAMPLES * SAMPLE_BYTES;
 
 pub(super) type BlockIndex = HashMap<SeriesId, Vec<Block>>;
 
@@ -51,7 +51,7 @@ impl Block {
         })
     }
 
-    fn byte_len(&self) -> usize {
+    pub(super) fn byte_len(&self) -> usize {
         self.count as usize * SAMPLE_BYTES
     }
 }
@@ -164,7 +164,7 @@ impl<'a> SegmentWriter<'a> {
     }
 }
 
-fn corrupt(path: &Path, reason: impl std::fmt::Display) -> StorageError {
+pub(super) fn corrupt(path: &Path, reason: impl std::fmt::Display) -> StorageError {
     StorageError::CorruptSegment(format!("{}: {reason}", path.display()))
 }
 
@@ -297,14 +297,17 @@ impl SegmentReader<'_> {
         if !(1..=MAX_SAMPLES as u32).contains(&block.count) || block.offset != self.offset {
             return Err(corrupt(self.path, "invalid sample count or block offset"));
         }
+
         self.offset = self
             .offset
             .checked_add(block.byte_len() as u64)
             .filter(|&end| end <= self.len)
             .ok_or_else(|| corrupt(self.path, "block exceeds file length"))?;
+
         if previous_end.is_some_and(|last| last >= block.start) {
             return Err(corrupt(self.path, "overlapping time ranges"));
         }
+
         let data = read_block(&mut self.reader, self.path, block, &mut self.buffer)?;
         if timestamp(&data[0]) != block.start
             || timestamp(&data[data.len() - 1]) != block.end
@@ -314,11 +317,45 @@ impl SegmentReader<'_> {
         {
             return Err(corrupt(self.path, "invalid block timestamps"));
         }
+
         Ok(())
     }
 }
 
-pub(super) fn read_block<'a>(
+pub(super) fn verify_block_bytes(
+    path: &Path,
+    block: &Block,
+    data: &[u8],
+) -> Result<(), StorageError> {
+    if crc32fast::hash(data) != block.checksum {
+        return Err(corrupt(
+            path,
+            format!("block checksum mismatch at offset {}", block.offset),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn decode_block_range(
+    block: &Block,
+    data: &[u8],
+    range: TimeRange,
+    query_context: &QueryContext,
+    out: &mut Vec<Sample>,
+) -> Result<(), QueryError> {
+    let _ = block; // once there's compression, decoder reads block encoding here
+
+    let chunks = data.as_chunks::<SAMPLE_BYTES>().0;
+    let samples = samples_in_range(chunks, range);
+
+    query_context.add_loaded_samples(samples.len())?;
+    out.reserve(samples.len());
+    out.extend(samples.iter().map(decode_sample));
+
+    Ok(())
+}
+
+fn read_block<'a>(
     reader: &mut impl Read,
     path: &Path,
     block: &Block,
@@ -326,21 +363,15 @@ pub(super) fn read_block<'a>(
 ) -> Result<&'a [[u8; SAMPLE_BYTES]], StorageError> {
     let data = &mut buffer[..block.byte_len()];
     read_exact(reader, path, data)?;
-    if crc32fast::hash(data) != block.checksum {
-        return Err(corrupt(
-            path,
-            format!("block checksum mismatch at offset {}", block.offset),
-        ));
-    }
+    verify_block_bytes(path, block, data)?;
+
     Ok(data.as_chunks::<SAMPLE_BYTES>().0)
 }
 
-pub(super) fn samples_in_range(
-    data: &[[u8; SAMPLE_BYTES]],
-    range: TimeRange,
-) -> &[[u8; SAMPLE_BYTES]] {
+fn samples_in_range(data: &[[u8; SAMPLE_BYTES]], range: TimeRange) -> &[[u8; SAMPLE_BYTES]] {
     let from = data.partition_point(|s| timestamp(s) < range.start);
     let to = data.partition_point(|s| timestamp(s) <= range.end);
+
     &data[from..to]
 }
 
@@ -348,7 +379,7 @@ fn timestamp(bytes: &[u8; SAMPLE_BYTES]) -> u64 {
     u64::from_le_bytes(bytes[..8].try_into().unwrap())
 }
 
-pub(super) fn decode_sample(bytes: &[u8; SAMPLE_BYTES]) -> Sample {
+fn decode_sample(bytes: &[u8; SAMPLE_BYTES]) -> Sample {
     Sample::new(
         timestamp(bytes),
         f64::from_le_bytes(bytes[8..].try_into().unwrap()),
